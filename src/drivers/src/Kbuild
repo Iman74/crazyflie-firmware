@@ -18,6 +18,7 @@ obj-y += pca9685.o
 obj-y += piezo.o
 obj-y += pmw3901.o
 obj-y += swd.o
+obj-y += tca6408a.o
 obj-y += uart1.o
 obj-y += uart2.o
 obj-y += uart_syslink.o
