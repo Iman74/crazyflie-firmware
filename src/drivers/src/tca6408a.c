@@ -74,7 +74,7 @@ bool tca6408aSetPin(Tca6408aDriver *dev, uint8_t pin, bool state)
 bool tca6408aGetPin(Tca6408aDriver *dev, uint8_t pin, bool *state)
 {
   uint8_t val;
-  if (!readReg(dev, REG_INPUT, &val)) return false;
+  if (!readReg(dev, TCA_REG_INPUT, &val)) return false;
   *state = (val & (1u << pin)) != 0;
   return true;
 }
