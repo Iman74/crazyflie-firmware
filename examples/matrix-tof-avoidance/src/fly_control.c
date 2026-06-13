@@ -152,7 +152,7 @@ void flyLand(void)
   }
 
   /* Hand control back to the commander and stop */
-  commanderNotifySetpointsStop(0);
+  commanderRelaxPriority();
   vTaskDelay(M2T(200));
 
   currentH = 0.f;
@@ -179,7 +179,7 @@ void flyAbort(void)
     vTaskDelay(M2T(20));
   }
 
-  commanderNotifySetpointsStop(0);
+  commanderRelaxPriority();
   vTaskDelay(M2T(200));
 
   currentH = 0.f;
