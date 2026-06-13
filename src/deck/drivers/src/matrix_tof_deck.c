@@ -67,8 +67,8 @@
 #define TCA6408A_INPUT_MASK     ((uint8_t)((1u << PIN_INT_FORWARD) | (1u << PIN_INT_BACKWARD)))
 
 /* ---- VL53L5CX I2C addresses ------------------------------------------- */
-#define VL53L5CX_ADDR_FORWARD   0x52u   /* default, unchanged */
-#define VL53L5CX_ADDR_BACKWARD  0x54u   /* reassigned during init */
+#define VL53L5CX_ADDR_FORWARD   ((uint8_t)0x52u)   /* default, unchanged */
+#define VL53L5CX_ADDR_BACKWARD  ((uint8_t)0x54u)   /* reassigned during init */
 
 /* ---- Sensor task config ------------------------------------------------ */
 #define TOF_TASK_NAME           "MTOF"
@@ -115,11 +115,10 @@ static void updateFrame(MatrixTofSensor s, VL53L5CX_ResultsData *r)
   logValid[s]   = 1u;
 }
 
-static bool initSensor(MatrixTofSensor s, uint16_t addr)
+static bool initSensor(MatrixTofSensor s, uint8_t addr)
 {
   VL53L5CX_Configuration *cfg = &sensorCfg[s];
-  cfg->platform.address = addr;
-  cfg->platform.i2cPort = I2C1_DEV;
+  cfg->platform = addr;   /* platform is uint8_t: the 8-bit wire address */
 
   if (vl53l5cx_init(cfg) != VL53L5CX_STATUS_OK) {
     DEBUG_PRINT("VL53L5CX[%u] init FAIL\n", s);
@@ -211,9 +210,8 @@ static void matrixTofInit(DeckInfo *info)
   tca6408aSetPin(&gpioExp, PIN_LPN_BACKWARD, true);
   vTaskDelay(M2T(10));
 
-  /* Temporarily point backward config at default address to issue the change */
-  sensorCfg[MATRIX_TOF_SENSOR_BACKWARD].platform.address = VL53L5CX_DEFAULT_I2C_ADDRESS;
-  sensorCfg[MATRIX_TOF_SENSOR_BACKWARD].platform.i2cPort = I2C1_DEV;
+  /* Backward sensor wakes at default address — set platform then reassign */
+  sensorCfg[MATRIX_TOF_SENSOR_BACKWARD].platform = (uint8_t)VL53L5CX_DEFAULT_I2C_ADDRESS;
   if (vl53l5cx_set_i2c_address(&sensorCfg[MATRIX_TOF_SENSOR_BACKWARD],
                                 VL53L5CX_ADDR_BACKWARD) != VL53L5CX_STATUS_OK) {
     DEBUG_PRINT("VL53L5CX[BWD] addr change FAIL\n");
