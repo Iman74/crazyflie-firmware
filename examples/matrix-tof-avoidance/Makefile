@@ -1,15 +1,13 @@
-# Matrix ToF obstacle avoidance application
+# Matrix ToF obstacle avoidance application (out-of-tree app build)
 #
-# Build with:
-#   make CRAZYFLIE_BASE=../.. PLATFORM=cf2
+# Build:
+#   make CRAZYFLIE_BASE=/abs/path/to/crazyflie-firmware PLATFORM=cf2
+# Flash (Crazyflie in bootloader mode):
+#   make CRAZYFLIE_BASE=/abs/path/to/crazyflie-firmware PLATFORM=cf2 cload
 #
-# The firmware repo (with feature/matrix-tof-deck merged into it) must be
-# pointed to by CRAZYFLIE_BASE.  Enable the deck driver in the firmware
-# config: CONFIG_DECK_MATRIX_TOF=y
+# Deck driver and app-layer CONFIG options live in ./oot-config.
+# Build output goes to ./build (separate from the firmware-root build).
 
-VPATH  += src
-PROJ_OBJ += app_main.o
-PROJ_OBJ += tof_process.o
-PROJ_OBJ += fly_control.o
+CRAZYFLIE_BASE ?= ../..
 
-include $(CRAZYFLIE_BASE)/Makefile
+include $(CRAZYFLIE_BASE)/tools/make/oot.mk

@@ -1,0 +1,9 @@
+# Out-of-tree object list for the Matrix ToF avoidance app.
+# Paths are relative to this directory (the OOT root).
+
+# Let the app sources find their own sibling headers (tof_process.h, ...).
+ccflags-y += -I$(src)/src
+
+obj-y += src/app_main.o
+obj-y += src/tof_process.o
+obj-y += src/fly_control.o
