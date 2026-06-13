@@ -20,6 +20,9 @@ obj-y += pmw3901.o
 obj-y += swd.o
 obj-y += tca6408a.o
 obj-y += vl53l5cx_api.o
+# ST vendor ULD does an intentional overlapping memcpy inside a temp buffer.
+# Suppress -Werror=restrict for this file only; do not touch our own code.
+CFLAGS_vl53l5cx_api.o := -Wno-restrict
 obj-y += vl53l5cx_platform.o
 obj-y += uart1.o
 obj-y += uart2.o
