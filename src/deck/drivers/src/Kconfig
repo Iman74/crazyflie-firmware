@@ -1,3 +1,13 @@
+config DECK_MATRIX_TOF
+    bool "Support the Matrix ToF deck (dual VL53L5CX 8x8)"
+    default n
+    help
+        The Matrix ToF deck carries two STMicroelectronics VL53L5CX
+        8x8 multi-zone Time-of-Flight sensors (forward and backward)
+        controlled via a TCA6408A I2C GPIO expander.
+        Exposes raw 64-zone distance frames for the obstacle avoidance
+        application layer.
+
 config DECK_ACTIVE_MARKER
     bool "Support the Active marker deck"
     default y
