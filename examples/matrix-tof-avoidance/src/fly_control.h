@@ -39,3 +39,9 @@ FlyState flyApplyCommand(FlyCommand cmd);
 
 /** Returns the current flight state. */
 FlyState flyGetState(void);
+
+/**
+ * Emergency abort: descend as fast as safely allowed and stop motors.
+ * Safe to call from any state — no-op if already IDLE.
+ */
+void flyAbort(void);

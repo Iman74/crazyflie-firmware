@@ -161,6 +161,33 @@ void flyLand(void)
   DEBUG_PRINT("Landed\n");
 }
 
+void flyAbort(void)
+{
+  if (state == FLY_STATE_IDLE) return;
+
+  state = FLY_STATE_LANDING;
+  DEBUG_PRINT("ABORT — emergency descent\n");
+
+  point_t pos;
+  memset(&pos, 0, sizeof(pos));
+  estimatorKalmanGetEstimatedPos(&pos);
+
+  /* Fast descent: 2 cm steps every 20 ms (~1 m/s down) */
+  float yaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+  for (int32_t i = (int32_t)(pos.z * 100.f); i > (int32_t)(LANDING_HEIGHT * 100.f); i--) {
+    sendPositionSetpoint(pos.x, pos.y, (float)i * 0.01f, yaw);
+    vTaskDelay(M2T(20));
+  }
+
+  commanderNotifySetpointsStop(0);
+  vTaskDelay(M2T(200));
+
+  currentH = 0.f;
+  prevVx   = 0.f;
+  state    = FLY_STATE_IDLE;
+  DEBUG_PRINT("Abort landing complete\n");
+}
+
 FlyState flyApplyCommand(FlyCommand cmd)
 {
   if (state != FLY_STATE_FLYING) return state;
