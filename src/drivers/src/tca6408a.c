@@ -27,12 +27,12 @@
 #include "tca6408a.h"
 #include "i2cdev.h"
 
-/* Register map */
+/* Register map — prefixed to avoid collision with nRF24L01reg.h macros */
 enum {
-  REG_INPUT      = 0x00,
-  REG_OUTPUT     = 0x01,
-  REG_POLARITY   = 0x02,
-  REG_CONFIG     = 0x03,
+  TCA_REG_INPUT    = 0x00,
+  TCA_REG_OUTPUT   = 0x01,
+  TCA_REG_POLARITY = 0x02,
+  TCA_REG_CONFIG   = 0x03,
 };
 
 static bool writeReg(Tca6408aDriver *dev, uint8_t reg, uint8_t val)
@@ -52,11 +52,11 @@ bool tca6408aInit(Tca6408aDriver *dev, I2C_Dev *i2cPort, uint8_t addr, uint8_t i
   dev->outputCache = 0x00;
 
   /* Drive all outputs low */
-  if (!writeReg(dev, REG_OUTPUT, 0x00)) return false;
+  if (!writeReg(dev, TCA_REG_OUTPUT, 0x00)) return false;
   /* No polarity inversion */
-  if (!writeReg(dev, REG_POLARITY, 0x00)) return false;
+  if (!writeReg(dev, TCA_REG_POLARITY, 0x00)) return false;
   /* Set pin directions */
-  if (!writeReg(dev, REG_CONFIG, inputMask)) return false;
+  if (!writeReg(dev, TCA_REG_CONFIG, inputMask)) return false;
 
   return true;
 }
@@ -68,7 +68,7 @@ bool tca6408aSetPin(Tca6408aDriver *dev, uint8_t pin, bool state)
   } else {
     dev->outputCache &= (uint8_t)~(1u << pin);
   }
-  return writeReg(dev, REG_OUTPUT, dev->outputCache);
+  return writeReg(dev, TCA_REG_OUTPUT, dev->outputCache);
 }
 
 bool tca6408aGetPin(Tca6408aDriver *dev, uint8_t pin, bool *state)
@@ -82,10 +82,10 @@ bool tca6408aGetPin(Tca6408aDriver *dev, uint8_t pin, bool *state)
 bool tca6408aWriteOutput(Tca6408aDriver *dev, uint8_t value)
 {
   dev->outputCache = value;
-  return writeReg(dev, REG_OUTPUT, value);
+  return writeReg(dev, TCA_REG_OUTPUT, value);
 }
 
 bool tca6408aReadInput(Tca6408aDriver *dev, uint8_t *value)
 {
-  return readReg(dev, REG_INPUT, value);
+  return readReg(dev, TCA_REG_INPUT, value);
 }
