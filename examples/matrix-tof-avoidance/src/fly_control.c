@@ -31,28 +31,34 @@
  * Tunable parameters
  * ========================================================================= */
 
-static float cfgHoverHeight  = 0.6f;   /* takeoff target height [m]        */
-static float cfgMaxVx        = 1.0f;   /* max forward speed [m/s]          */
-static float cfgMaxYawRate   = 60.f;   /* max yaw rate [deg/s]             */
-static float cfgMaxVz        = 0.5f;   /* max vertical speed [m/s]         */
-static float cfgMaxAx        = 1.0f;   /* max forward accel [m/s²]         */
-static float cfgMaxNegAx     = 10.0f;  /* max forward decel [m/s²]         */
-/* Height band around hover target before auto-correction kicks in [m] */
+static float cfgHoverHeight  = 0.6f;    /* takeoff target height [m]        */
+static float cfgTakeoffSpeed = 0.30f;   /* ascent speed [m/s] (smooth)      */
+static float cfgLandSpeed    = 0.15f;   /* descent speed [m/s] (slow/smooth)*/
+static float cfgSpinRate     = 45.0f;   /* yaw rate for the 360 [deg/s]     */
+static float cfgStartHeight  = 0.10f;   /* first liftoff height [m]         */
+
+/* Legacy avoidance params (flyApplyCommand) — kept for that mode. */
+static float cfgMaxVx        = 1.0f;
+static float cfgMaxYawRate   = 60.f;
+static float cfgMaxVz        = 0.5f;
+static float cfgMaxAx        = 1.0f;
+static float cfgMaxNegAx     = 10.0f;
 static float cfgHeightBand   = 0.05f;
-static float cfgHeightCorr   = 0.05f;  /* height correction step [m/s]     */
-static uint16_t cfgFlyTimeSec = 0u;    /* 0 = fly indefinitely             */
+static float cfgHeightCorr   = 0.05f;
+static uint16_t cfgFlyTimeSec = 0u;
 
 /* =========================================================================
  * Fixed limits
  * ========================================================================= */
 
-#define MAX_HEIGHT         1.2f
-#define MIN_HEIGHT         0.2f
+#define MAX_HEIGHT         1.5f
+#define MIN_HEIGHT         0.1f
 #define LANDING_HEIGHT     0.07f
 #define TOF_PERIOD_S       (1.0f / 15.0f)
 
-#define TAKEOFF_STEP_MS    30u
-#define SETTLE_MS          300u
+#define STEP_MS            20u           /* 50 Hz setpoint stream            */
+#define STEP_S             (STEP_MS / 1000.0f)
+#define SETTLE_MS          400u
 #define PRELAND_DELAY_MS   500u
 
 /* =========================================================================
@@ -63,6 +69,11 @@ static FlyState  state        = FLY_STATE_IDLE;
 static float     currentH     = 0.f;
 static float     prevVx       = 0.f;
 static uint32_t  flightStartMs = 0u;
+
+/* Pose held fixed during the choreography so there is no lateral drift. */
+static float     holdX        = 0.f;
+static float     holdY        = 0.f;
+static float     holdYaw      = 0.f;
 
 /* =========================================================================
  * Helpers
@@ -104,6 +115,25 @@ static void sendVelocitySetpoint(float vx, float vy, float z, float yawRate)
   commanderSetSetpoint(&sp, 3);
 }
 
+/* Hold an absolute x/y/z position while commanding a yaw RATE. This rotates
+ * the drone in place: position control prevents lateral drift, and the yaw
+ * rate gives a continuous, wrap-free spin (absolute-yaw stepping would fight
+ * the controller's shortest-path logic near ±180°). */
+static void sendSpinSetpoint(float x, float y, float z, float yawRate)
+{
+  setpoint_t sp;
+  memset(&sp, 0, sizeof(sp));
+  sp.mode.x   = modeAbs;
+  sp.mode.y   = modeAbs;
+  sp.mode.z   = modeAbs;
+  sp.mode.yaw = modeVelocity;
+  sp.position.x       = x;
+  sp.position.y       = y;
+  sp.position.z       = z;
+  sp.attitudeRate.yaw = yawRate;
+  commanderSetSetpoint(&sp, 3);
+}
+
 /* =========================================================================
  * Public API
  * ========================================================================= */
@@ -112,46 +142,171 @@ void flyTakeOff(void)
 {
   vTaskDelay(M2T(PRELAND_DELAY_MS));
 
-  estimatorKalmanInit();
-
+  /* Capture the pose to hold throughout: current x/y and heading. The
+   * estimator was already reset and converged during preflight, so we do NOT
+   * re-init it here (that would zero the position mid-stream). */
   point_t pos;
   memset(&pos, 0, sizeof(pos));
   estimatorKalmanGetEstimatedPos(&pos);
+  holdX   = pos.x;
+  holdY   = pos.y;
+  holdYaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
 
-  /* Ramp up from 0.3 m to cfgHoverHeight in 1 cm steps */
-  uint32_t steps = (uint32_t)((cfgHoverHeight - 0.3f) * 100.f);
-  for (uint32_t i = 0; i < steps; i++) {
-    sendPositionSetpoint(pos.x, pos.y, 0.3f + (float)i * 0.01f, 0.f);
-    vTaskDelay(M2T(TAKEOFF_STEP_MS));
+  state         = FLY_STATE_FLYING;
+  flightStartMs = nowMs();
+  prevVx        = 0.f;
+
+  /* Smooth constant-velocity ascent from the initial liftoff height to the
+   * hover target. The position controller eases each small step, so the climb
+   * looks fluid. */
+  float dz = cfgTakeoffSpeed * STEP_S;           /* metres per step */
+  for (float z = cfgStartHeight; z < cfgHoverHeight; z += dz) {
+    sendPositionSetpoint(holdX, holdY, z, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
   }
 
-  currentH       = cfgHoverHeight;
-  prevVx         = 0.f;
-  flightStartMs  = nowMs();
-  state          = FLY_STATE_FLYING;
+  /* Settle at hover before the next move */
+  uint32_t settleSteps = (SETTLE_MS / STEP_MS);
+  for (uint32_t i = 0; i < settleSteps; i++) {
+    sendPositionSetpoint(holdX, holdY, cfgHoverHeight, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
+  }
 
-  vTaskDelay(M2T(SETTLE_MS));
-  DEBUG_PRINT("Airborne at %.2f m\n", (double)cfgHoverHeight);
+  currentH = cfgHoverHeight;
+  DEBUG_PRINT("Airborne and hovering at %.2f m\n", (double)cfgHoverHeight);
+}
+
+void flySpin360(void)
+{
+  if (state != FLY_STATE_FLYING) return;
+
+  DEBUG_PRINT("Spinning 360 at %.0f deg/s\n", (double)cfgSpinRate);
+
+  float rate = cfgSpinRate;
+  if (rate < 5.0f)   rate = 5.0f;     /* keep it sane / smooth */
+  if (rate > 120.0f) rate = 120.0f;
+
+  float    durationS = 360.0f / rate;
+  uint32_t steps     = (uint32_t)(durationS / STEP_S);
+
+  /* Spin in place at whatever altitude we are currently holding. */
+  float z = (currentH > MIN_HEIGHT) ? currentH : cfgHoverHeight;
+
+  for (uint32_t i = 0; i < steps; i++) {
+    sendSpinSetpoint(holdX, holdY, z, rate);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  /* Stop the rotation and settle, holding position with zero yaw rate */
+  uint32_t settleSteps = (SETTLE_MS / STEP_MS);
+  for (uint32_t i = 0; i < settleSteps; i++) {
+    sendSpinSetpoint(holdX, holdY, z, 0.0f);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  /* Refresh held heading after the spin so landing keeps it steady */
+  holdYaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+  DEBUG_PRINT("Spin complete\n");
+}
+
+void flyClimbToCeiling(void)
+{
+  if (state != FLY_STATE_FLYING) return;
+
+  state = FLY_STATE_CLIMB_TO_CEILING;
+  DEBUG_PRINT("Climbing to ceiling at %.2f m/s\n", (double)cfgTakeoffSpeed);
+
+  /* Smooth constant-velocity ascent from current height, monitoring TOF
+   * for ceiling detection. Stop and land when ceiling is detected. */
+  float dz = cfgTakeoffSpeed * STEP_S;  /* metres per step */
+  float z = currentH;
+
+  while (z < MAX_HEIGHT) {
+    sendPositionSetpoint(holdX, holdY, z, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
+
+    /* Refresh ceiling/ground detection from the live front sensor, then
+     * check it (tofProcessFrame() is otherwise not called in this mode). */
+    tofUpdateDetection();
+    if (tofGetCeilingDetected()) {
+      DEBUG_PRINT("Ceiling detected at %.2f m\n", (double)z);
+      currentH = z;
+      break;
+    }
+
+    z += dz;
+  }
+
+  if (z >= MAX_HEIGHT) {
+    DEBUG_PRINT("Reached maximum altitude %.2f m\n", (double)MAX_HEIGHT);
+    currentH = MAX_HEIGHT;
+  }
+
+  /* Maneuver complete — back to the normal flying state so the subsequent
+   * spins and height moves are not skipped by their FLY_STATE_FLYING guard. */
+  state = FLY_STATE_FLYING;
+}
+
+void flyGoToHeight(float targetHeight)
+{
+  if (state != FLY_STATE_FLYING) return;
+
+  DEBUG_PRINT("Going to height %.2f m\n", (double)targetHeight);
+
+  /* Smooth ascent or descent to target height */
+  float dz = cfgTakeoffSpeed * STEP_S;  /* metres per step */
+  float z = currentH;
+
+  if (targetHeight > z) {
+    /* Ascending */
+    while (z < targetHeight && z < MAX_HEIGHT) {
+      sendPositionSetpoint(holdX, holdY, z, holdYaw);
+      vTaskDelay(M2T(STEP_MS));
+      z += dz;
+    }
+  } else {
+    /* Descending */
+    while (z > targetHeight && z > MIN_HEIGHT) {
+      sendPositionSetpoint(holdX, holdY, z, holdYaw);
+      vTaskDelay(M2T(STEP_MS));
+      z -= dz;
+    }
+  }
+
+  /* Settle at target height */
+  uint32_t settleSteps = (SETTLE_MS / STEP_MS);
+  for (uint32_t i = 0; i < settleSteps; i++) {
+    sendPositionSetpoint(holdX, holdY, targetHeight, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  currentH = targetHeight;
+  DEBUG_PRINT("Reached height %.2f m\n", (double)targetHeight);
 }
 
 void flyLand(void)
 {
   state = FLY_STATE_LANDING;
+  DEBUG_PRINT("Landing slowly at %.2f m/s\n", (double)cfgLandSpeed);
 
-  point_t pos;
-  memset(&pos, 0, sizeof(pos));
-  estimatorKalmanGetEstimatedPos(&pos);
+  /* Slow, smooth constant-velocity descent from the current height down to
+   * the cut-off height, holding x/y/yaw so it drops straight down. */
+  float startZ = currentH > 0.f ? currentH : cfgHoverHeight;
+  float dz     = cfgLandSpeed * STEP_S;          /* metres per step */
 
-  float yaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
-  float h   = pos.z;
-
-  /* Ramp down in 1 cm steps */
-  for (int32_t i = (int32_t)(h * 100.f); i > (int32_t)(LANDING_HEIGHT * 100.f); i--) {
-    sendPositionSetpoint(pos.x, pos.y, (float)i * 0.01f, yaw);
-    vTaskDelay(M2T(40));
+  for (float z = startZ; z > LANDING_HEIGHT; z -= dz) {
+    sendPositionSetpoint(holdX, holdY, z, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
   }
 
-  /* Hand control back to the commander and stop */
+  /* Brief hold at the cut-off height so it touches down gently */
+  uint32_t touchSteps = (PRELAND_DELAY_MS / STEP_MS);
+  for (uint32_t i = 0; i < touchSteps; i++) {
+    sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, holdYaw);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  /* Hand control back to the commander and stop the motors */
   commanderRelaxPriority();
   vTaskDelay(M2T(200));
 
@@ -159,6 +314,19 @@ void flyLand(void)
   prevVx   = 0.f;
   state    = FLY_STATE_IDLE;
   DEBUG_PRINT("Landed\n");
+}
+
+void flySpinIfGroundDetected(void)
+{
+  if (state != FLY_STATE_FLYING) return;
+
+  tofUpdateDetection();
+  if (tofGetGroundDetected()) {
+    DEBUG_PRINT("Ground detected — spinning 360° before landing\n");
+    flySpin360();
+  } else {
+    DEBUG_PRINT("No ground detected — skipping final spin\n");
+  }
 }
 
 void flyAbort(void)
@@ -237,12 +405,21 @@ FlyState flyGetState(void)
   return state;
 }
 
+float flyGetCurrentHeight(void)
+{
+  return currentH;
+}
+
 /* =========================================================================
  * Parameters
  * ========================================================================= */
 
 PARAM_GROUP_START(flyCtrl)
 PARAM_ADD(PARAM_FLOAT,  hoverH,    &cfgHoverHeight)
+PARAM_ADD(PARAM_FLOAT,  takeoffV,  &cfgTakeoffSpeed)
+PARAM_ADD(PARAM_FLOAT,  landV,     &cfgLandSpeed)
+PARAM_ADD(PARAM_FLOAT,  spinRate,  &cfgSpinRate)
+PARAM_ADD(PARAM_FLOAT,  startH,    &cfgStartHeight)
 PARAM_ADD(PARAM_FLOAT,  maxVx,     &cfgMaxVx)
 PARAM_ADD(PARAM_FLOAT,  maxYaw,    &cfgMaxYawRate)
 PARAM_ADD(PARAM_FLOAT,  maxVz,     &cfgMaxVz)

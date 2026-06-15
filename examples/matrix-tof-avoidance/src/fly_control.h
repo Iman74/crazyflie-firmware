@@ -19,16 +19,42 @@
 #include "tof_process.h"   /* FlyCommand */
 
 typedef enum {
-  FLY_STATE_IDLE    = 0,
-  FLY_STATE_FLYING  = 1,
-  FLY_STATE_LANDING = 2,
+  FLY_STATE_IDLE              = 0,
+  FLY_STATE_FLYING            = 1,
+  FLY_STATE_LANDING           = 2,
+  FLY_STATE_CLIMB_TO_CEILING  = 3,
 } FlyState;
 
 /** Initiate takeoff to the configured hover height.  Blocks until stable. */
 void flyTakeOff(void);
 
-/** Initiate landing sequence.  Blocks until motors are stopped. */
+/**
+ * Rotate the drone 360 degrees in place: position-held on x/y/z at the
+ * takeoff pose while yawing at a constant rate. Blocks until the rotation
+ * completes. No-op unless currently FLY_STATE_FLYING.
+ */
+void flySpin360(void);
+
+/**
+ * Climb smoothly until ceiling is detected (TOF). Does NOT land automatically.
+ * Use after takeoff; follow with flySpin360() at ceiling height.
+ */
+void flyClimbToCeiling(void);
+
+/**
+ * Move to a specific altitude (ascending or descending).
+ * Smooth motion with settling delay. Clamps to valid range [MIN_HEIGHT, MAX_HEIGHT].
+ */
+void flyGoToHeight(float targetHeight);
+
+/** Initiate a slow, smooth landing sequence.  Blocks until motors stop. */
 void flyLand(void);
+
+/**
+ * Check if ground has been detected. If yes, spin 360° before landing.
+ * Called just before landing to celebrate reaching the ground.
+ */
+void flySpinIfGroundDetected(void);
 
 /**
  * Apply one velocity command.  Must be called from the control loop while
@@ -39,6 +65,9 @@ FlyState flyApplyCommand(FlyCommand cmd);
 
 /** Returns the current flight state. */
 FlyState flyGetState(void);
+
+/** Returns the current altitude (height) in meters. */
+float flyGetCurrentHeight(void);
 
 /**
  * Emergency abort: descend as fast as safely allowed and stop motors.
