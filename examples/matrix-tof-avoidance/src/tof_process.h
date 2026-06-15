@@ -46,3 +46,23 @@ typedef struct {
  * Pure function — no side-effects other than updating internal LOG/PARAM vars.
  */
 FlyCommand tofProcessFrame(const MatrixTofFrame *frame);
+
+/**
+ * Query if ceiling has been detected by the latest ToF frame.
+ * Used by climb-to-ceiling task to determine when to initiate landing.
+ */
+bool tofGetCeilingDetected(void);
+
+/**
+ * Query if ground has been detected by the latest ToF frame.
+ * Used to trigger spin before landing.
+ */
+bool tofGetGroundDetected(void);
+
+/**
+ * Pull the latest front-sensor frame and run it through tofProcessFrame() so
+ * the ceiling/ground detection flags are refreshed. Call this from flight
+ * maneuvers that poll tofGetCeilingDetected()/tofGetGroundDetected() (the spin
+ * choreography does not otherwise call tofProcessFrame()).
+ */
+void tofUpdateDetection(void);

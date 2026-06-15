@@ -24,6 +24,9 @@
 #include "log.h"
 #include "param.h"
 
+#define DEBUG_MODULE "TOFDET"
+#include "debug.h"
+
 /* =========================================================================
  * Tunable parameters (all exposed via PARAM — no recompile needed)
  * ========================================================================= */
@@ -39,7 +42,7 @@ static uint16_t disProcess = 2000u;
 
 /* Ground / ceiling detection thresholds [mm] */
 static uint16_t disGround  = 400u;
-static uint16_t disCeiling = 600u;
+static uint16_t disCeiling = 800u;  /* increased from 600mm */
 
 /* Minimum blob size (pixels) to treat as obstacle */
 static uint8_t minBlobPx = 2u;
@@ -101,6 +104,50 @@ static float logVz;
 static float logTurn;
 static int16_t logMinDist;
 static uint8_t logBlobCount;
+static uint8_t logCeilingDetected;  /* for climb-to-ceiling task */
+static uint8_t logGroundDetected;   /* for ground detection before landing */
+
+/* Latest vertical-band metrics (set by analyzeVerticalStructure), exposed as
+ * logs and printed to the console. Declared here so tofUpdateDetection() — which
+ * is defined above the analyzer — can see them. */
+static int16_t logCeilTopMm = -1;   /* nearest distance in the top band [mm] */
+static int16_t logCeilMidMm = -1;   /* nearest distance in the middle band   */
+static int16_t logGndBotMm  = -1;   /* nearest distance in the bottom band   */
+
+/* =========================================================================
+ * Ceiling and ground detection for flight tasks
+ * ========================================================================= */
+
+bool tofGetCeilingDetected(void)
+{
+  return logCeilingDetected != 0u;
+}
+
+bool tofGetGroundDetected(void)
+{
+  return logGroundDetected != 0u;
+}
+
+void tofUpdateDetection(void)
+{
+  MatrixTofFrame f;
+  if (!matrixTofGetFrame(MATRIX_TOF_SENSOR_FORWARD, &f) || !f.valid) return;
+
+  (void)tofProcessFrame(&f);   /* side-effect: refreshes detection flags */
+
+  /* Console report: print on any change, plus a periodic heartbeat so you can
+   * watch the bands live without flooding the log. */
+  static uint8_t  prevCeil = 0xFFu, prevGnd = 0xFFu;
+  static uint16_t beat = 0u;
+  bool changed = (logCeilingDetected != prevCeil) || (logGroundDetected != prevGnd);
+  if (changed || (beat++ % 25u) == 0u) {
+    DEBUG_PRINT("detect top=%dmm mid=%dmm bot=%dmm -> ceiling=%u ground=%u\n",
+                logCeilTopMm, logCeilMidMm, logGndBotMm,
+                logCeilingDetected, logGroundDetected);
+    prevCeil = logCeilingDetected;
+    prevGnd  = logGroundDetected;
+  }
+}
 
 /* =========================================================================
  * DFS connected-component labelling
@@ -249,6 +296,8 @@ static FlyCommand decide(const Blob *blobs, uint8_t n)
 
   if (sel < 0) {
     /* Nothing close — fly forward */
+    logCeilingDetected = 0u;
+    logGroundDetected = 0u;
     return (FlyCommand){ .vx = VEL_FULL, .vz = 0.f, .turn = 0.f };
   }
 
@@ -259,18 +308,24 @@ static FlyCommand decide(const Blob *blobs, uint8_t n)
     /* Too close — back off */
     vx   = VEL_FEAR;
     turn = 0.f;
+    logCeilingDetected = 0u;
+    logGroundDetected = 0u;
 
   } else if (b->botRow >= GROUND_ROW_MIN &&
              b->minDist < disGround &&
              b->centRow >= MID_ROW) {
     /* Ground approaching */
     vz = VEL_UP;
+    logCeilingDetected = 0u;
+    logGroundDetected = 1u;  /* signal ground detected */
 
   } else if (b->topRow <= CEILING_ROW_MAX &&
-             b->minDist < disCeiling &&
-             b->centRow < MID_ROW) {
-    /* Ceiling approaching */
+             b->minDist < disCeiling) {
+    /* Ceiling approaching (must be in top rows, distance < threshold)
+     * Removed centRow check because ceiling directly above fills entire FOV */
     vz = VEL_DOWN;
+    logCeilingDetected = 1u;  /* signal ceiling detected */
+    logGroundDetected = 0u;
 
   } else if (b->minDist < disReact) {
     /* Scale forward velocity linearly between disStop and disReact */
@@ -302,11 +357,68 @@ static FlyCommand decide(const Blob *blobs, uint8_t n)
 
   } else {
     vx = VEL_FULL;
+    logCeilingDetected = 0u;
+    logGroundDetected = 0u;
   }
 
   turn = escapeTurn(turn);
 
   return (FlyCommand){ .vx = vx, .vz = vz, .turn = turn };
+}
+
+/* =========================================================================
+ * Ceiling / ground detection from the vertical distance profile (ToF only)
+ *
+ * The sensor faces forward with a ~45° vertical FoV: row 0 looks up ~+22°,
+ * row 7 looks down ~-22°, middle rows look straight ahead. A horizontal
+ * surface ABOVE the drone is seen only by the upper rows, at a slant range
+ * that grows as the rays tilt down — so a ceiling appears as "closest returns
+ * in the top band, farther/empty below". A vertical wall ahead is roughly
+ * uniform across rows (closest at the middle); a floor mirrors the ceiling.
+ * We use that vertical gradient to tell a ceiling from a wall with ToF alone.
+ * ========================================================================= */
+
+/* Top band must be at least this much closer than the middle band to count as
+ * a ceiling/floor (rejects a flat wall, where the middle is the closest). */
+static uint16_t ceilGradient = 200u;   /* [mm] */
+static uint8_t  bandMinValid = 2u;     /* min valid zones in a band to trust  */
+
+static void analyzeVerticalStructure(const uint16_t dist[TOF_ROWS][TOF_COLS])
+{
+  uint16_t rowMin[TOF_ROWS];
+  uint8_t  rowValid[TOF_ROWS];
+  for (uint8_t r = 0; r < TOF_ROWS; r++) {
+    rowMin[r]   = UINT16_MAX;
+    rowValid[r] = 0u;
+    for (uint8_t c = 0; c < TOF_COLS; c++) {
+      if (dist[r][c] != UINT16_MAX) {
+        rowValid[r]++;
+        if (dist[r][c] < rowMin[r]) rowMin[r] = dist[r][c];
+      }
+    }
+  }
+
+  /* Nearest valid distance in the top / middle / bottom bands */
+  uint16_t topD = (rowMin[0] < rowMin[1]) ? rowMin[0] : rowMin[1];
+  uint16_t midD = (rowMin[3] < rowMin[4]) ? rowMin[3] : rowMin[4];
+  uint16_t botD = (rowMin[6] < rowMin[7]) ? rowMin[6] : rowMin[7];
+  uint8_t  topV = (uint8_t)(rowValid[0] + rowValid[1]);
+  uint8_t  botV = (uint8_t)(rowValid[6] + rowValid[7]);
+
+  /* Ceiling: top band close, and clearly closer than the middle (or the
+   * middle sees nothing) → a surface above with open space ahead. */
+  bool ceiling = (topD < disCeiling) && (topV >= bandMinValid) &&
+                 ((midD == UINT16_MAX) || ((uint32_t)topD + ceilGradient <= midD));
+
+  /* Ground: the mirror image at the bottom band. */
+  bool ground  = (botD < disGround) && (botV >= bandMinValid) &&
+                 ((midD == UINT16_MAX) || ((uint32_t)botD + ceilGradient <= midD));
+
+  logCeilingDetected = ceiling ? 1u : 0u;
+  logGroundDetected  = ground  ? 1u : 0u;
+  logCeilTopMm = (topD == UINT16_MAX) ? -1 : (int16_t)topD;
+  logCeilMidMm = (midD == UINT16_MAX) ? -1 : (int16_t)midD;
+  logGndBotMm  = (botD == UINT16_MAX) ? -1 : (int16_t)botD;
 }
 
 /* =========================================================================
@@ -352,6 +464,12 @@ FlyCommand tofProcessFrame(const MatrixTofFrame *frame)
   /* ---- 4. Decision ----------------------------------------------------- */
   FlyCommand cmd = decide(blobs, nCapped);
 
+  /* ---- 4b. Ceiling/ground from the vertical gradient (ToF-only, robust).
+   * This is the authority for the detection flags — it overrides the simpler
+   * blob-based guesses in decide() because it can separate a ceiling from a
+   * forward wall. ----------------------------------------------------------*/
+  analyzeVerticalStructure(dist);
+
   /* ---- 5. Update log variables ---------------------------------------- */
   logVx        = cmd.vx;
   logVz        = cmd.vz;
@@ -374,13 +492,20 @@ PARAM_ADD(PARAM_UINT16, disFear,     &disFear)
 PARAM_ADD(PARAM_UINT16, disProcess,  &disProcess)
 PARAM_ADD(PARAM_UINT16, disGround,   &disGround)
 PARAM_ADD(PARAM_UINT16, disCeiling,  &disCeiling)
+PARAM_ADD(PARAM_UINT16, ceilGrad,    &ceilGradient)
+PARAM_ADD(PARAM_UINT8,  bandValid,   &bandMinValid)
 PARAM_ADD(PARAM_UINT8,  minBlobPx,   &minBlobPx)
 PARAM_GROUP_STOP(tofProc)
 
 LOG_GROUP_START(tofProc)
-LOG_ADD(LOG_FLOAT,  vx,        &logVx)
-LOG_ADD(LOG_FLOAT,  vz,        &logVz)
-LOG_ADD(LOG_FLOAT,  turn,      &logTurn)
-LOG_ADD(LOG_INT16,  minDist,   &logMinDist)
-LOG_ADD(LOG_UINT8,  blobs,     &logBlobCount)
+LOG_ADD(LOG_FLOAT,  vx,          &logVx)
+LOG_ADD(LOG_FLOAT,  vz,          &logVz)
+LOG_ADD(LOG_FLOAT,  turn,        &logTurn)
+LOG_ADD(LOG_INT16,  minDist,     &logMinDist)
+LOG_ADD(LOG_UINT8,  blobs,       &logBlobCount)
+LOG_ADD(LOG_UINT8,  ceilingDet,  &logCeilingDetected)
+LOG_ADD(LOG_UINT8,  groundDet,   &logGroundDetected)
+LOG_ADD(LOG_INT16,  ceilTop,     &logCeilTopMm)
+LOG_ADD(LOG_INT16,  ceilMid,     &logCeilMidMm)
+LOG_ADD(LOG_INT16,  gndBot,      &logGndBotMm)
 LOG_GROUP_STOP(tofProc)
