@@ -42,30 +42,31 @@ static volatile bool    gTuneBusy = false;
  * Loudness compare is fixed from A4, exactly like the boot self-test, so
  * higher notes come out louder.
  * ========================================================================= */
-/* Buzz a single motor. Each note hops to the next motor (see playSeq) so only
- * one prop is energised at a time and the previous one has relaxed. */
-static void motorTone(int motor, uint16_t freqHz, bool on)
+/* Buzz all four motors together — loudest and cleanest. */
+static void motorTone(uint16_t freqHz, bool on)
 {
   uint16_t ratio = on ? (uint16_t)((MOTORS_TIM_BEEP_CLK_FREQ / 440u) / TONE_LOUDNESS) : 0u;
-  motorsBeep(motor, on, freqHz, ratio);
+  for (int m = MOTOR_M1; m <= MOTOR_M4; m++) {
+    motorsBeep(m, on, freqHz, ratio);
+  }
 }
 
 /* ---- Tunes: {frequency Hz, duration ms}; freq 0 = rest; {0,0} = end ----- */
 typedef struct { uint16_t f; uint16_t ms; } Note;
 
-/* Short rising "rrrr" ticks, one per motor as it climbs. */
+/* Rising "rrrr" buzzes, one per second-ish. */
 static const Note tuneCountdown[] = {
-  {C5,200},{0,250}, {D5,200},{0,250}, {E5,200},{0,250},
-  {F5,200},{0,250}, {G5,260},{0,200}, {0,0}
+  {C5,300},{0,300}, {D5,300},{0,300}, {E5,300},{0,300},
+  {F5,300},{0,300}, {G5,380},{0,250}, {0,0}
 };
-/* Quick rising fanfare. */
+/* Rising fanfare. */
 static const Note tuneClear[] = {
-  {C5,140},{0,60}, {E5,140},{0,60}, {G5,140},{0,60}, {C6,300},{0,250}, {0,0}
+  {C5,200},{0,80}, {E5,200},{0,80}, {G5,200},{0,80}, {C6,420},{0,300}, {0,0}
 };
-/* Shutdown phrase: a short rising-then-held close on the motors. */
+/* Shutdown phrase: rising-then-held close on the motors. */
 static const Note tuneDone[] = {
-  {C5,160},{0,60}, {E5,160},{0,60}, {G5,160},{0,60}, {C6,160},{0,60},
-  {E6,160},{0,60}, {G6,450},{0,300}, {0,0}
+  {C5,220},{0,70}, {E5,220},{0,70}, {G5,220},{0,70}, {C6,220},{0,70},
+  {E6,220},{0,70}, {G6,600},{0,350}, {0,0}
 };
 /* One error beep; soundTask repeats it gCode times then gaps and loops. */
 static const Note tuneErrorBeep[] = { {A4,250},{0,150}, {0,0} };
@@ -77,7 +78,7 @@ static const Note tuneErrorBeep[] = { {A4,250},{0,150}, {0,0} };
  * re-assert the tone every tick to win the timer register back, otherwise the
  * note collapses to a single ~1 ms tick. For a rest (f == 0) we just wait. */
 #define REASSERT_MS 1u
-static void holdNote(int motor, uint16_t f, uint16_t ms)
+static void holdNote(uint16_t f, uint16_t ms)
 {
   if (f == 0u) {                 /* rest: let the stabilizer keep motors at 0 */
     vTaskDelay(M2T(ms));
@@ -85,21 +86,17 @@ static void holdNote(int motor, uint16_t f, uint16_t ms)
   }
   uint32_t elapsed = 0u;
   while (elapsed < ms) {
-    motorTone(motor, f, true);   /* re-stamp the duty the stabilizer just cleared */
+    motorTone(f, true);          /* re-stamp the duty the stabilizer just cleared */
     vTaskDelay(M2T(REASSERT_MS));
     elapsed += REASSERT_MS;
   }
-  motorTone(motor, f, false);
+  motorTone(f, false);
 }
 
 static void playSeq(const Note *seq)
 {
-  int motor = MOTOR_M1;
   for (const Note *n = seq; !(n->f == 0u && n->ms == 0u); n++) {
-    holdNote(motor, n->f, n->ms);
-    if (n->f) {                  /* hop to the next motor only after a real note */
-      motor = (motor == MOTOR_M4) ? MOTOR_M1 : motor + 1;
-    }
+    holdNote(n->f, n->ms);
   }
 }
 
