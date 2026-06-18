@@ -87,7 +87,7 @@
 
 /* After the app reaches a terminal state (error, or idle after landing) the
  * drone powers itself off after this timeout to save the battery. */
-#define IDLE_SHUTDOWN_MS  60000u
+#define IDLE_SHUTDOWN_MS  20000u
 
 /* Preflight gate result. The numeric value doubles as the number of error
  * beeps emitted, so a failure can be diagnosed by ear without a console. */
@@ -260,6 +260,99 @@ static PreflightResult preflightCheck(void)
 }
 
 /* =========================================================================
+ * On-ground health tests (same ones the cfclient "Health check" triggers,
+ * implemented in the firmware health.c module — we just poke its params/logs).
+ *
+ *  - Propeller test: spins each motor briefly and measures vibration to catch
+ *    a missing / broken / loose prop. HARD GATE — a fail aborts the flight.
+ *  - Battery-under-load test: spins the motors and checks voltage sag. Logged
+ *    as OK or WARN only; it does NOT block flight.
+ *
+ * Runs after preflight, before the countdown, and waits for the motors to go
+ * fully still afterwards so the countdown/takeoff begins from a stable state.
+ * Returns true if the propeller test passed (safe to fly).
+ * ========================================================================= */
+#define PROP_TEST_FINISHED_BIT  0x80u   /* health.c sets bit 7 when prop test done */
+#define PROP_TEST_ALL_PASS      0x0Fu   /* bits 0..3 = M1..M4 each passed          */
+#define PROP_TEST_TIMEOUT_MS    8000u
+/* Vibration band for a healthy, spinning prop, calibrated from this drone's
+ * measured per-motor values:
+ *   M1=8.89  M2=1.81  M3=15.49  (spinning, healthy)   M4=0.01 (NOT spinning)
+ * LOW catches a dead / missing prop (reads ~0), set above M4's 0.01 but well
+ * below the slowest healthy motor (M2=1.81). HIGH is kept generous so a
+ * healthy-but-buzzy motor (M3=15.49) is not false-failed. Both are live-tunable
+ * via health.propTestThreshold (high) and health.propTestThresholdL (low). */
+#define PROP_TEST_LOW_THRESH    0.5f
+#define PROP_TEST_HIGH_THRESH   50.0f
+#define BAT_TEST_WAIT_MS        3000u   /* battery test has no "done" flag — fixed wait */
+#define MOTOR_SETTLE_MS         1500u   /* let props stop fully before the countdown    */
+
+static bool runHealthTests(void)
+{
+  paramVarId_t pThresh = paramGetVarId("health", "propTestThreshold");
+  paramVarId_t pThreshL = paramGetVarId("health", "propTestThresholdL");
+  paramVarId_t pStart  = paramGetVarId("health", "startPropTest");
+  paramVarId_t bStart  = paramGetVarId("health", "startBatTest");
+  logVarId_t   mPass   = logGetVarId("health", "motorPass");
+  logVarId_t   bPass   = logGetVarId("health", "batteryPass");
+
+  /* If the firmware health module isn't available, don't false-fail — just
+   * skip the tests and let the rest of preflight stand. */
+  if (!PARAM_VARID_IS_VALID(pStart) || !logVarIdIsValid(mPass)) {
+    DEBUG_PRINT("Health: test module unavailable — skipping prop/battery test\n");
+    return true;
+  }
+
+  /* ---- Propeller test (hard gate) ---- */
+  DEBUG_PRINT("Health: propeller test (motors will spin briefly)...\n");
+  if (PARAM_VARID_IS_VALID(pThresh)) {
+    paramSetFloat(pThresh, PROP_TEST_HIGH_THRESH);   /* enable pass/fail judging */
+  }
+  if (PARAM_VARID_IS_VALID(pThreshL)) {
+    paramSetFloat(pThreshL, PROP_TEST_LOW_THRESH);   /* fail a non-spinning motor */
+  }
+  if (PARAM_VARID_IS_VALID(pStart)) {
+    paramSetInt(pStart, 1);
+  }
+
+  uint32_t waited = 0u;
+  uint8_t  motorPass = 0u;
+  while (waited < PROP_TEST_TIMEOUT_MS) {
+    vTaskDelay(M2T(100));
+    waited += 100u;
+    motorPass = (uint8_t)logGetUint(mPass);
+    if (motorPass & PROP_TEST_FINISHED_BIT) break;   /* test finished */
+  }
+
+  if (!(motorPass & PROP_TEST_FINISHED_BIT)) {
+    DEBUG_PRINT("Health: propeller test did not finish (timeout)\n");
+    return false;
+  }
+  if ((motorPass & PROP_TEST_ALL_PASS) != PROP_TEST_ALL_PASS) {
+    DEBUG_PRINT("Health: PROPELLER TEST FAILED (motorPass=0x%02x) — aborting\n",
+                motorPass);
+    return false;
+  }
+  DEBUG_PRINT("Health: propeller test PASSED (all 4 motors)\n");
+
+  /* ---- Battery-under-load test (log only, no gate) ---- */
+  DEBUG_PRINT("Health: battery-under-load test...\n");
+  if (PARAM_VARID_IS_VALID(bStart)) {
+    paramSetInt(bStart, 1);
+    vTaskDelay(M2T(BAT_TEST_WAIT_MS));
+    if ((uint8_t)logGetUint(bPass)) {
+      DEBUG_PRINT("Health: battery OK under load\n");
+    } else {
+      DEBUG_PRINT("Health: WARNING — battery sags under load (still flying)\n");
+    }
+  }
+
+  /* Let the props come to a complete stop before the countdown begins. */
+  vTaskDelay(M2T(MOTOR_SETTLE_MS));
+  return true;
+}
+
+/* =========================================================================
  * Main app entry point
  * ========================================================================= */
 
@@ -283,11 +376,33 @@ void appMain(void)
     errorAndShutdown((uint8_t)pf);   /* does not return */
   }
 
+  /* Cap how fast the drone is allowed to move vertically. This limits the
+   * climb/descent ADJUSTMENT speed only — it does NOT touch the height sensor.
+   * When the down sensor sees an object and the height estimate bumps, the
+   * controller can now only correct at this rate, so the drone rises and falls
+   * gently instead of snapping. Our planned climbs are 0.3 m/s, well under it,
+   * so normal flight is unaffected. (Firmware floors zVelMax at 0.5 m/s.) */
+  paramVarId_t zVelId = paramGetVarId("posCtlPid", "zVelMax");
+  if (PARAM_VARID_IS_VALID(zVelId)) {
+    paramSetFloat(zVelId, 0.5f);
+    DEBUG_PRINT("Vertical speed capped at 0.5 m/s\n");
+  }
+
   /* Back sensor is optional — note its presence but never block on it */
   if (waitForSensor(MATRIX_TOF_SENSOR_BACKWARD, 500u)) {
     DEBUG_PRINT("Back sensor present\n");
   } else {
     DEBUG_PRINT("Back sensor absent — flying with front only\n");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* STEP 1b — On-ground health tests (props gate, battery warn).        */
+  /*   Runs BEFORE the countdown and settles the motors first, so the    */
+  /*   countdown/takeoff starts from a stable, verified state.           */
+  /* ------------------------------------------------------------------ */
+
+  if (!runHealthTests()) {
+    errorAndShutdown(8);   /* code 8 = propeller test failed — does not return */
   }
 
   /* ------------------------------------------------------------------ */
@@ -359,6 +474,13 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
 
   flyLand();
+
+  /* If a tumble/crash tripped at any point above, the motion calls already
+   * bailed out (and the supervisor cut the motors). Show the crash code and
+   * power off instead of the celebratory "done" phrase. */
+  if (flyCrashed()) {
+    errorAndShutdown(7);                        /* code 7 = crash — does not return */
+  }
 
   signalsLed(LED_PAT_DONE);
   signalsTune(TUNE_DONE);
