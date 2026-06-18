@@ -54,22 +54,22 @@ static void motorTone(uint16_t freqHz, bool on)
 /* ---- Tunes: {frequency Hz, duration ms}; freq 0 = rest; {0,0} = end ----- */
 typedef struct { uint16_t f; uint16_t ms; } Note;
 
-/* Rising "rrrr" buzzes, one per second-ish. */
+/* Rising short ticks, one per second-ish. */
 static const Note tuneCountdown[] = {
-  {C5,300},{0,300}, {D5,300},{0,300}, {E5,300},{0,300},
-  {F5,300},{0,300}, {G5,380},{0,250}, {0,0}
+  {C5,120},{0,350}, {D5,120},{0,350}, {E5,120},{0,350},
+  {F5,120},{0,350}, {G5,160},{0,300}, {0,0}
 };
 /* Rising fanfare. */
 static const Note tuneClear[] = {
-  {C5,200},{0,80}, {E5,200},{0,80}, {G5,200},{0,80}, {C6,420},{0,300}, {0,0}
+  {C5,100},{0,70}, {E5,100},{0,70}, {G5,100},{0,70}, {C6,180},{0,250}, {0,0}
 };
-/* Shutdown phrase: rising-then-held close on the motors. */
+/* Shutdown phrase: quick rising-then-held close on the motors. */
 static const Note tuneDone[] = {
-  {C5,220},{0,70}, {E5,220},{0,70}, {G5,220},{0,70}, {C6,220},{0,70},
-  {E6,220},{0,70}, {G6,600},{0,350}, {0,0}
+  {C5,100},{0,60}, {E5,100},{0,60}, {G5,100},{0,60}, {C6,100},{0,60},
+  {E6,100},{0,60}, {G6,260},{0,300}, {0,0}
 };
 /* One error beep; soundTask repeats it gCode times then gaps and loops. */
-static const Note tuneErrorBeep[] = { {A4,250},{0,150}, {0,0} };
+static const Note tuneErrorBeep[] = { {A4,120},{0,150}, {0,0} };
 
 /* Hold one note for ms milliseconds.
  *
