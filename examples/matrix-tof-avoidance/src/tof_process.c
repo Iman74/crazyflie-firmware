@@ -130,7 +130,9 @@ bool tofGetGroundDetected(void)
 
 void tofUpdateDetection(void)
 {
-  MatrixTofFrame f;
+  /* static: this 260-byte frame would otherwise sit on the caller's stack
+   * inside the flight loop. Only ever called from the single app task. */
+  static MatrixTofFrame f;
   if (!matrixTofGetFrame(MATRIX_TOF_SENSOR_FORWARD, &f) || !f.valid) return;
 
   (void)tofProcessFrame(&f);   /* side-effect: refreshes detection flags */
@@ -156,18 +158,40 @@ void tofUpdateDetection(void)
 static const int8_t kRowNbr[8] = { -1, -1, -1,  0,  0,  1,  1,  1 };
 static const int8_t kColNbr[8] = { -1,  0,  1, -1,  1, -1,  0,  1 };
 
+/* Iterative flood-fill with an explicit stack. The original recursive version
+ * could recurse up to TOF_ROWS*TOF_COLS (64) levels deep, which — combined with
+ * the large frame buffers in the call chain — overflowed the app task stack and
+ * corrupted adjacent RAM (seen as a syslink queue-overflow assert in flight).
+ * Each cell is marked visited when pushed, so it is enqueued at most once and
+ * the explicit stack never exceeds TOF_ROWS*TOF_COLS entries. */
 static void dfs(const bool grid[TOF_ROWS][TOF_COLS],
                 bool visited[TOF_ROWS][TOF_COLS],
-                uint8_t r, uint8_t c)
+                uint8_t r0, uint8_t c0)
 {
-  visited[r][c] = true;
-  for (uint8_t k = 0; k < 8u; k++) {
-    int8_t nr = (int8_t)r + kRowNbr[k];
-    int8_t nc = (int8_t)c + kColNbr[k];
-    if (nr >= 0 && nr < (int8_t)TOF_ROWS &&
-        nc >= 0 && nc < (int8_t)TOF_COLS &&
-        grid[nr][nc] && !visited[nr][nc]) {
-      dfs(grid, visited, (uint8_t)nr, (uint8_t)nc);
+  uint8_t stackR[TOF_ROWS * TOF_COLS];
+  uint8_t stackC[TOF_ROWS * TOF_COLS];
+  uint8_t sp = 0u;
+
+  visited[r0][c0] = true;
+  stackR[sp] = r0;
+  stackC[sp] = c0;
+  sp++;
+
+  while (sp > 0u) {
+    sp--;
+    uint8_t r = stackR[sp];
+    uint8_t c = stackC[sp];
+    for (uint8_t k = 0; k < 8u; k++) {
+      int8_t nr = (int8_t)r + kRowNbr[k];
+      int8_t nc = (int8_t)c + kColNbr[k];
+      if (nr >= 0 && nr < (int8_t)TOF_ROWS &&
+          nc >= 0 && nc < (int8_t)TOF_COLS &&
+          grid[nr][nc] && !visited[nr][nc]) {
+        visited[nr][nc] = true;
+        stackR[sp] = (uint8_t)nr;
+        stackC[sp] = (uint8_t)nc;
+        sp++;
+      }
     }
   }
 }

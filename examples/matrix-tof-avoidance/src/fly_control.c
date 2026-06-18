@@ -221,13 +221,18 @@ void flyClimbToCeiling(void)
   float dz = cfgTakeoffSpeed * STEP_S;  /* metres per step */
   float z = currentH;
 
+  uint8_t detDiv = 0u;
   while (z < MAX_HEIGHT) {
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
 
     /* Refresh ceiling/ground detection from the live front sensor, then
-     * check it (tofProcessFrame() is otherwise not called in this mode). */
-    tofUpdateDetection();
+     * check it (tofProcessFrame() is otherwise not called in this mode).
+     * Run it at ~12 Hz, not every 50 Hz setpoint step — the blob detection is
+     * CPU-heavy and must not starve the radio/stabilizer tasks. */
+    if ((detDiv++ % 4u) == 0u) {
+      tofUpdateDetection();
+    }
     if (tofGetCeilingDetected()) {
       DEBUG_PRINT("Ceiling detected at %.2f m\n", (double)z);
       currentH = z;

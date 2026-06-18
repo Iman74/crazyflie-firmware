@@ -8,5 +8,7 @@ CONFIG_DECK_MATRIX_TOF=y
 CONFIG_DECK_FORCE="matrixTof"
 
 CONFIG_APP_ENABLE=y
-CONFIG_APP_STACKSIZE=1024
+# 2048 words (8 KB): headroom for the ToF detection call chain (frame buffer +
+# blob arrays). 1024 was too tight and overflowed the stack during the climb.
+CONFIG_APP_STACKSIZE=2048
 CONFIG_APP_PRIORITY=1
