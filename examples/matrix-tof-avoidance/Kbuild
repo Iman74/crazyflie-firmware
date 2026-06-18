@@ -7,3 +7,4 @@ ccflags-y += -I$(src)/src
 obj-y += src/app_main.o
 obj-y += src/tof_process.o
 obj-y += src/fly_control.o
+obj-y += src/signals.o

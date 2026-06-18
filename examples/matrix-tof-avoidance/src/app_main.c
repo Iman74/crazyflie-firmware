@@ -59,13 +59,12 @@
 
 #include "debug.h"
 #include "system.h"
-#include "led.h"
-#include "buzzer.h"
 #include "pm.h"
 #include "param.h"
 #include "log.h"
 #include "supervisor.h"
 
+#include "signals.h"
 #include "matrix_tof_deck.h"
 #include "tof_process.h"
 #include "fly_control.h"
@@ -86,12 +85,9 @@
 #define EST_TIMEOUT_MS       10000u  /* give up if it never settles          */
 #define EST_SAMPLE_MS        100u
 
-/* Beep frequencies (Hz) */
-#define FREQ_C5    523u
-#define FREQ_E5    659u
-#define FREQ_G5    784u
-#define FREQ_HIGH  1047u  /* C6 — done signal  */
-#define FREQ_ERROR  200u  /* low drone = error  */
+/* After the app reaches a terminal state (error, or idle after landing) the
+ * drone powers itself off after this timeout to save the battery. */
+#define IDLE_SHUTDOWN_MS  60000u
 
 /* Preflight gate result. The numeric value doubles as the number of error
  * beeps emitted, so a failure can be diagnosed by ear without a console. */
@@ -106,84 +102,36 @@ typedef enum {
 } PreflightResult;
 
 /* =========================================================================
- * Signal helpers — buzzer + LEDs
+ * Feedback helpers — thin wrappers over the independent signals module.
+ * The LED and sound run in their own tasks; here we only trigger them.
  * ========================================================================= */
 
-static void beep(uint32_t freqHz, uint32_t durationMs)
+/* Block until any currently-playing tune has finished (so the motors are
+ * silent before we arm, and so a one-shot tune plays to completion). */
+static void waitTuneDone(void)
 {
-  buzzerOn(freqHz);
-  vTaskDelay(M2T(durationMs));
-  buzzerOff();
-}
-
-static void signalError(uint8_t code)
-{
-  /* The CF2.1 has no buzzer, so feedback is a repeating RED LED blink-code:
-   * the red LEDs flash `code` times, then a long gap, forever. Count the
-   * flashes to identify the failed preflight check (see PreflightResult).
-   * The buzzer calls are harmless and only sound if a buzzer deck is fitted.
-   * The drone never takes off; reset after fixing the cause. */
-  DEBUG_PRINT("FATAL: error code %u — repeating %u-blink LED code\n", code, code);
-  ledClearAll();
-
-  while (1) {
-    for (uint8_t i = 0; i < code; i++) {
-      ledSet(LED_RED_L, true);
-      ledSet(LED_RED_R, true);
-      beep(FREQ_ERROR, 180);        /* 180 ms on (audible only with a buzzer) */
-      ledSet(LED_RED_L, false);
-      ledSet(LED_RED_R, false);
-      vTaskDelay(M2T(220));         /* gap between flashes */
-    }
-    vTaskDelay(M2T(1200));          /* long gap, then repeat the count */
+  vTaskDelay(M2T(30));                       /* let the sound task pick it up */
+  while (signalsTuneBusy()) {
+    vTaskDelay(M2T(20));
   }
 }
 
-static void signalCountdown(void)
+/* Show the error code (red blinks + audible beeps) for the shutdown timeout,
+ * then power off. Does not return. */
+static void errorAndShutdown(uint8_t code)
 {
-  /* 5 seconds: alternate green L/R each second */
-  DEBUG_PRINT("Countdown: %u seconds\n", PREFLIGHT_WAIT_S);
-  ledClearAll();
-  for (uint8_t s = 0; s < PREFLIGHT_WAIT_S; s++) {
-    DEBUG_PRINT("  T-%u\n", (unsigned)(PREFLIGHT_WAIT_S - s));
-    bool left = (s % 2u == 0u);
-    ledSet(LED_GREEN_L, left);
-    ledSet(LED_GREEN_R, !left);
-    beep(FREQ_C5, 80);          /* short click each second */
-    vTaskDelay(M2T(920));       /* remainder of the second */
-  }
-  ledClearAll();
-}
+  DEBUG_PRINT("FATAL: error code %u — blink/beep code, power off in %us\n",
+              code, (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
+  signalsErrorCode(code);
+  signalsLed(LED_PAT_ERROR);
+  signalsTune(TUNE_ERROR);                   /* repeats on its own task */
 
-static void signalClearToFly(void)
-{
-  /* Three ascending beeps: C5 → E5 → G5 */
-  DEBUG_PRINT("CLEAR TO FLY\n");
-  beep(FREQ_C5, 120);
-  vTaskDelay(M2T(60));
-  beep(FREQ_E5, 120);
-  vTaskDelay(M2T(60));
-  beep(FREQ_G5, 200);
-
-  /* Both greens solid for 500 ms */
-  ledSet(LED_GREEN_L, true);
-  ledSet(LED_GREEN_R, true);
-  vTaskDelay(M2T(500));
-}
-
-static void signalDone(void)
-{
-  /* Three quick high beeps + greens flash */
-  DEBUG_PRINT("Flight complete\n");
-  ledClearAll();
-  for (uint8_t i = 0; i < 3u; i++) {
-    ledSet(LED_GREEN_L, true);
-    ledSet(LED_GREEN_R, true);
-    beep(FREQ_HIGH, 100);
-    ledSet(LED_GREEN_L, false);
-    ledSet(LED_GREEN_R, false);
-    vTaskDelay(M2T(100));
-  }
+  vTaskDelay(M2T(IDLE_SHUTDOWN_MS));
+  DEBUG_PRINT("Error timeout — shutting down\n");
+  signalsTune(TUNE_NONE);
+  signalsLed(LED_PAT_OFF);
+  systemRequestShutdown();
+  while (1) vTaskDelay(M2T(10000));
 }
 
 /* =========================================================================
@@ -320,17 +268,19 @@ void appMain(void)
   vTaskDelay(M2T(BOOT_DELAY_MS));
   systemWaitStart();
 
+  signalsInit();   /* start the independent LED + sound tasks */
+
   DEBUG_PRINT("Matrix ToF avoidance starting\n");
 
   /* ------------------------------------------------------------------ */
   /* STEP 1 — Preflight safety gate                                      */
   /*   Charger, battery, orientation, front sensor, estimator, canFly.   */
-  /*   Any failure → N error beeps (N = failure code) + red blink loop.  */
+  /*   Any failure → error code (red blinks + beeps) then power off.     */
   /* ------------------------------------------------------------------ */
 
   PreflightResult pf = preflightCheck();
   if (pf != PREFLIGHT_OK) {
-    signalError((uint8_t)pf);   /* does not return */
+    errorAndShutdown((uint8_t)pf);   /* does not return */
   }
 
   /* Back sensor is optional — note its presence but never block on it */
@@ -341,26 +291,28 @@ void appMain(void)
   }
 
   /* ------------------------------------------------------------------ */
-  /* STEP 2 — Countdown (5 seconds)                                     */
+  /* STEP 2 — Countdown (the tune lasts 5 s; LED animates on its task)   */
   /* ------------------------------------------------------------------ */
 
-  signalCountdown();
+  DEBUG_PRINT("Countdown\n");
+  signalsLed(LED_PAT_COUNTDOWN);
+  signalsTune(TUNE_COUNTDOWN);
+  waitTuneDone();
 
   /* ------------------------------------------------------------------ */
-  /* STEP 3 — Clear to fly signal                                       */
+  /* STEP 3 — Clear to fly (wait for it to finish so motors are quiet)   */
   /* ------------------------------------------------------------------ */
 
-  signalClearToFly();
+  DEBUG_PRINT("CLEAR TO FLY\n");
+  signalsTune(TUNE_CLEAR);
+  waitTuneDone();
 
   /* ------------------------------------------------------------------ */
   /* STEP 4 — Smooth takeoff                                            */
   /* ------------------------------------------------------------------ */
 
+  signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
   flyTakeOff();
-
-  /* Green right on = airborne */
-  ledClearAll();
-  ledSet(LED_GREEN_R, true);
 
   /* ------------------------------------------------------------------ */
   /* STEP 5 — Climb until ceiling detected OR reach max height         */
@@ -407,11 +359,18 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
 
   flyLand();
-  signalDone();
 
-  ledClearAll();
-  DEBUG_PRINT("App done — idle\n");
+  signalsLed(LED_PAT_DONE);
+  signalsTune(TUNE_DONE);
+  waitTuneDone();
 
-  /* Keep task alive; nothing else to do */
+  DEBUG_PRINT("App done — idle, will power off in %u s\n",
+              (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
+
+  /* Idle for the timeout, then power the drone off to save the battery. */
+  vTaskDelay(M2T(IDLE_SHUTDOWN_MS));
+  DEBUG_PRINT("Idle timeout — shutting down\n");
+  signalsLed(LED_PAT_OFF);
+  systemRequestShutdown();
   while (1) vTaskDelay(M2T(10000));
 }
