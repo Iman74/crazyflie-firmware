@@ -74,3 +74,10 @@ float flyGetCurrentHeight(void);
  * Safe to call from any state — no-op if already IDLE.
  */
 void flyAbort(void);
+
+/**
+ * True once a tumble/crash was detected mid-flight. The motion calls bail out
+ * immediately when this trips (motors are already cut by the supervisor), so
+ * the main app should check this after each step and go straight to shutdown.
+ */
+bool flyCrashed(void);

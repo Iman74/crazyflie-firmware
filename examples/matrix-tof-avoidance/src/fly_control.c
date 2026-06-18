@@ -20,6 +20,7 @@
 
 #include "commander.h"
 #include "estimator_kalman.h"
+#include "supervisor.h"
 #include "log.h"
 #include "param.h"
 #include "pm.h"
@@ -34,7 +35,11 @@
 static float cfgHoverHeight  = 0.6f;    /* takeoff target height [m]        */
 static float cfgTakeoffSpeed = 0.30f;   /* ascent speed [m/s] (smooth)      */
 static float cfgLandSpeed    = 0.15f;   /* descent speed [m/s] (slow/smooth)*/
-static float cfgSpinRate     = 45.0f;   /* yaw rate for the 360 [deg/s]     */
+static float cfgSpinRate     = 7.5f;    /* yaw rate [deg/s] — very slow on purpose:
+                                           the Flow deck's optical flow drifts
+                                           under fast yaw, making the drone
+                                           wander. Lower = steadier/precise.   */
+static float cfgSpinAngle    = 90.0f;   /* how far each "spin" turns [deg]    */
 static float cfgStartHeight  = 0.10f;   /* first liftoff height [m]         */
 
 /* Legacy avoidance params (flyApplyCommand) — kept for that mode. */
@@ -51,7 +56,7 @@ static uint16_t cfgFlyTimeSec = 0u;
  * Fixed limits
  * ========================================================================= */
 
-#define MAX_HEIGHT         1.5f
+#define MAX_HEIGHT         1.6f
 #define MIN_HEIGHT         0.1f
 #define LANDING_HEIGHT     0.07f
 #define TOF_PERIOD_S       (1.0f / 15.0f)
@@ -135,6 +140,42 @@ static void sendSpinSetpoint(float x, float y, float z, float yawRate)
 }
 
 /* =========================================================================
+ * Crash safety
+ *
+ * The firmware supervisor already cuts the motors the instant it detects a
+ * tumble/crash (it returns false from supervisorAreMotorsAllowedToRun(), so
+ * the stabilizer calls motorsStop()). This guard lets the choreography react
+ * just as fast: every motion loop calls flyCrashGuard() each step; on a crash
+ * it relaxes our setpoint priority, marks the flight aborted, and returns true
+ * so the loop bails out immediately instead of fighting a downed drone.
+ * ========================================================================= */
+static volatile bool gCrashed = false;
+
+bool flyCrashed(void)
+{
+  return gCrashed;
+}
+
+static bool flyCrashGuard(void)
+{
+  if (gCrashed) return true;
+  if (supervisorIsCrashed() || supervisorIsTumbled()) {
+    gCrashed = true;
+    commanderRelaxPriority();      /* stop forcing setpoints onto a downed drone */
+    /* Hard kill: disarm so the motors stop and STAY stopped. Without this the
+     * supervisor can re-allow the motors once the drone settles on the ground
+     * and they would spin back up — dangerous. Disarming locks them off until
+     * the next power cycle. */
+    supervisorRequestArming(false);
+    state    = FLY_STATE_IDLE;
+    currentH = 0.f;
+    DEBUG_PRINT("CRASH/TUMBLE detected — disarmed, motors locked off\n");
+    return true;
+  }
+  return false;
+}
+
+/* =========================================================================
  * Public API
  * ========================================================================= */
 
@@ -161,6 +202,7 @@ void flyTakeOff(void)
    * looks fluid. */
   float dz = cfgTakeoffSpeed * STEP_S;           /* metres per step */
   for (float z = cfgStartHeight; z < cfgHoverHeight; z += dz) {
+    if (flyCrashGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
   }
@@ -180,19 +222,25 @@ void flySpin360(void)
 {
   if (state != FLY_STATE_FLYING) return;
 
-  DEBUG_PRINT("Spinning 360 at %.0f deg/s\n", (double)cfgSpinRate);
+  DEBUG_PRINT("Spinning %.0f deg at %.0f deg/s\n",
+              (double)cfgSpinAngle, (double)cfgSpinRate);
 
   float rate = cfgSpinRate;
   if (rate < 5.0f)   rate = 5.0f;     /* keep it sane / smooth */
   if (rate > 120.0f) rate = 120.0f;
 
-  float    durationS = 360.0f / rate;
+  float angle = cfgSpinAngle;
+  if (angle < 10.0f)  angle = 10.0f;
+  if (angle > 360.0f) angle = 360.0f;
+
+  float    durationS = angle / rate;
   uint32_t steps     = (uint32_t)(durationS / STEP_S);
 
   /* Spin in place at whatever altitude we are currently holding. */
   float z = (currentH > MIN_HEIGHT) ? currentH : cfgHoverHeight;
 
   for (uint32_t i = 0; i < steps; i++) {
+    if (flyCrashGuard()) return;
     sendSpinSetpoint(holdX, holdY, z, rate);
     vTaskDelay(M2T(STEP_MS));
   }
@@ -223,6 +271,7 @@ void flyClimbToCeiling(void)
 
   uint8_t detDiv = 0u;
   while (z < MAX_HEIGHT) {
+    if (flyCrashGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
 
@@ -265,6 +314,7 @@ void flyGoToHeight(float targetHeight)
   if (targetHeight > z) {
     /* Ascending */
     while (z < targetHeight && z < MAX_HEIGHT) {
+      if (flyCrashGuard()) return;
       sendPositionSetpoint(holdX, holdY, z, holdYaw);
       vTaskDelay(M2T(STEP_MS));
       z += dz;
@@ -272,6 +322,7 @@ void flyGoToHeight(float targetHeight)
   } else {
     /* Descending */
     while (z > targetHeight && z > MIN_HEIGHT) {
+      if (flyCrashGuard()) return;
       sendPositionSetpoint(holdX, holdY, z, holdYaw);
       vTaskDelay(M2T(STEP_MS));
       z -= dz;
@@ -300,6 +351,7 @@ void flyLand(void)
   float dz     = cfgLandSpeed * STEP_S;          /* metres per step */
 
   for (float z = startZ; z > LANDING_HEIGHT; z -= dz) {
+    if (flyCrashGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
   }
@@ -424,6 +476,7 @@ PARAM_ADD(PARAM_FLOAT,  hoverH,    &cfgHoverHeight)
 PARAM_ADD(PARAM_FLOAT,  takeoffV,  &cfgTakeoffSpeed)
 PARAM_ADD(PARAM_FLOAT,  landV,     &cfgLandSpeed)
 PARAM_ADD(PARAM_FLOAT,  spinRate,  &cfgSpinRate)
+PARAM_ADD(PARAM_FLOAT,  spinAngle, &cfgSpinAngle)
 PARAM_ADD(PARAM_FLOAT,  startH,    &cfgStartHeight)
 PARAM_ADD(PARAM_FLOAT,  maxVx,     &cfgMaxVx)
 PARAM_ADD(PARAM_FLOAT,  maxYaw,    &cfgMaxYawRate)
