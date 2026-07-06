@@ -1,0 +1,5 @@
+# Enable the app layer. Nothing else is needed — this example uses no decks,
+# no estimator, no flight. It just buzzes the motors and powers off.
+CONFIG_APP_ENABLE=y
+CONFIG_APP_PRIORITY=1
+CONFIG_APP_STACKSIZE=512
