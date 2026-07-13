@@ -72,7 +72,9 @@ static uint16_t cfgFlyTimeSec = 0u;
  * State
  * ========================================================================= */
 
-static FlyState  state        = FLY_STATE_IDLE;
+/* uint8_t (not FlyState) so it can be exposed directly to the log system
+ * below without a shadow variable — the enum values all fit in a byte. */
+static uint8_t   state        = FLY_STATE_IDLE;
 static float     currentH     = 0.f;
 static float     prevVx       = 0.f;
 static uint32_t  flightStartMs = 0u;
@@ -489,7 +491,7 @@ FlyState flyApplyCommand(FlyCommand cmd)
 
 FlyState flyGetState(void)
 {
-  return state;
+  return (FlyState)state;
 }
 
 float flyGetCurrentHeight(void)
@@ -500,6 +502,16 @@ float flyGetCurrentHeight(void)
 /* =========================================================================
  * Parameters
  * ========================================================================= */
+
+/* =========================================================================
+ * Logging — lets a ground-station dashboard show flight state/height
+ * without needing to poll params or guess from position alone.
+ * ========================================================================= */
+
+LOG_GROUP_START(flyCtrl)
+LOG_ADD(LOG_UINT8, state,  &state)
+LOG_ADD(LOG_FLOAT,  height, &currentH)
+LOG_GROUP_STOP(flyCtrl)
 
 PARAM_GROUP_START(flyCtrl)
 PARAM_ADD(PARAM_FLOAT,  hoverH,    &cfgHoverHeight)
