@@ -22,6 +22,7 @@
 /* Continuous LED patterns (onboard Crazyflie LEDs). */
 typedef enum {
   LED_PAT_OFF = 0,
+  LED_PAT_WAITING,     /* slow single green blink — armed, waiting for START */
   LED_PAT_COUNTDOWN,   /* green L/R alternating          */
   LED_PAT_FLYING,      /* slow green heartbeat            */
   LED_PAT_DONE,        /* green solid                    */

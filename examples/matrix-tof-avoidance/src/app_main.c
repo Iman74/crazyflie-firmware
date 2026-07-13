@@ -410,15 +410,37 @@ void appMain(void)
   }
 
   /* ------------------------------------------------------------------ */
-  /* STEP 1c — Pick up any remote START parameters sent before takeoff.  */
-  /*   The flight still launches with defaults if nothing arrives — this */
-  /*   is an override, not a gate, so the drone stays flyable with zero  */
-  /*   Python involvement. flightDurationSec is enforced between the     */
-  /*   choreography phases below, not inside fly_control.                */
+  /* STEP 1c — Wait for a remote START command. The drone NEVER launches */
+  /*   on its own: preflight/health checks only prove it is safe to fly, */
+  /*   they do not authorise takeoff. A ground-station operator must be  */
+  /*   connected and send START (with optional hoverHeight /             */
+  /*   flightDurationSec) before the countdown begins. If nobody does,   */
+  /*   the drone powers off after the idle timeout instead of flying.    */
   /* ------------------------------------------------------------------ */
 
+  DEBUG_PRINT("Armed — waiting for remote START command...\n");
+  signalsLed(LED_PAT_WAITING);
+
   AppStartParams startParams;
-  cmdLinkPollStart(&startParams);
+  bool gotStart = false;
+  uint32_t startDeadline = xTaskGetTickCount() + pdMS_TO_TICKS(IDLE_SHUTDOWN_MS);
+  while (xTaskGetTickCount() < startDeadline) {
+    if (cmdLinkPollStart(&startParams)) {
+      gotStart = true;
+      break;
+    }
+    vTaskDelay(M2T(100));
+  }
+
+  if (!gotStart) {
+    DEBUG_PRINT("No START received within %u s — never armed, shutting down\n",
+                (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
+    signalsLed(LED_PAT_OFF);
+    systemRequestShutdown();
+    while (1) vTaskDelay(M2T(10000));
+  }
+
+  DEBUG_PRINT("START received — beginning flight sequence\n");
   if (startParams.hoverHeight > 0.05f) {
     paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
     if (PARAM_VARID_IS_VALID(hoverId)) {

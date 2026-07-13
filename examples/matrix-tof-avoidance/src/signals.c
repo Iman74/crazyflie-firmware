@@ -157,6 +157,11 @@ static void ledTask(void *arg)
   uint32_t tick = 0u;
   for (;;) {
     switch (gLed) {
+      case LED_PAT_WAITING: {
+        bool on = (tick % 10u) < 5u;               /* slow 1 s on / 1 s off */
+        allLeds(on, false, false, false);
+        break;
+      }
       case LED_PAT_COUNTDOWN: {
         bool phase = ((tick / 5u) & 1u) != 0u;     /* ~0.5 s swap */
         allLeds(phase, !phase, false, false);
