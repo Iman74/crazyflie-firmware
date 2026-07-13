@@ -113,6 +113,7 @@ typedef enum {
   APP_STATUS_CHECKING = 0,   /* preflight/health tests still running       */
   APP_STATUS_ARMED     = 1,  /* checks passed, waiting for remote START    */
   APP_STATUS_FAILED    = 2,  /* a check failed — see gFailReason           */
+  APP_STATUS_LANDED    = 3,  /* flight complete, landed, idle forever      */
 } AppStatus;
 
 static uint8_t gAppStatus = APP_STATUS_CHECKING;
@@ -134,7 +135,9 @@ static void waitTuneDone(void)
 }
 
 /* Show the error code (red blinks + audible beeps) for the shutdown timeout,
- * then power off. Does not return. */
+ * then power off. This is the one case allowed to power itself off — a
+ * genuine failure (preflight/health check failed, or a crash). Success
+ * paths never do this; see the end of appMain(). Does not return. */
 static void errorAndShutdown(uint8_t code)
 {
   DEBUG_PRINT("FATAL: error code %u — blink/beep code, power off in %us\n",
@@ -427,102 +430,74 @@ void appMain(void)
   }
 
   /* ------------------------------------------------------------------ */
-  /* STEP 1c — Wait for a remote START command. The drone NEVER launches */
-  /*   on its own: preflight/health checks only prove it is safe to fly, */
-  /*   they do not authorise takeoff. A ground-station operator must be  */
-  /*   connected and send START (with optional hoverHeight /             */
-  /*   flightDurationSec) before the countdown begins. If nobody does,   */
-  /*   the drone powers off after the idle timeout instead of flying.    */
+  /* STEP 1c onward — repeats forever: wait for START, fly, land, repeat. */
+  /*   The drone NEVER launches on its own: preflight/health checks only */
+  /*   prove it is safe to fly, they do not authorise takeoff. A ground-  */
+  /*   station operator must send START (with optional hoverHeight /     */
+  /*   flightDurationSec) before each countdown. After landing, control  */
+  /*   returns to ARMED instead of going idle — fly again as many times  */
+  /*   as you like without a power cycle. The wait has no timeout: the   */
+  /*   drone stays ARMED and waits as long as it takes, and never gives  */
+  /*   up or powers itself off on a successful landing.                 */
   /* ------------------------------------------------------------------ */
 
-  DEBUG_PRINT("Armed — waiting for remote START command...\n");
-  gAppStatus = APP_STATUS_ARMED;
-  signalsLed(LED_PAT_WAITING);
+  for (;;) {
+    DEBUG_PRINT("Armed — waiting for remote START command...\n");
+    gAppStatus = APP_STATUS_ARMED;
+    signalsLed(LED_PAT_WAITING);
 
-  AppStartParams startParams;
-  bool gotStart = false;
-  uint32_t startDeadline = xTaskGetTickCount() + pdMS_TO_TICKS(IDLE_SHUTDOWN_MS);
-  while (xTaskGetTickCount() < startDeadline) {
-    if (cmdLinkPollStart(&startParams)) {
-      gotStart = true;
-      break;
+    AppStartParams startParams;
+    while (!cmdLinkPollStart(&startParams)) {
+      vTaskDelay(M2T(100));
     }
-    vTaskDelay(M2T(100));
-  }
 
-  if (!gotStart) {
-    DEBUG_PRINT("No START received within %u s — never armed, shutting down\n",
-                (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
-    signalsLed(LED_PAT_OFF);
-    systemRequestShutdown();
-    while (1) vTaskDelay(M2T(10000));
-  }
-
-  DEBUG_PRINT("START received — beginning flight sequence\n");
-  if (startParams.hoverHeight > 0.05f) {
-    paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
-    if (PARAM_VARID_IS_VALID(hoverId)) {
-      paramSetFloat(hoverId, startParams.hoverHeight);
-      DEBUG_PRINT("Remote START: hover height set to %.2f m\n", (double)startParams.hoverHeight);
+    DEBUG_PRINT("START received — beginning flight sequence\n");
+    if (startParams.hoverHeight > 0.05f) {
+      paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
+      if (PARAM_VARID_IS_VALID(hoverId)) {
+        paramSetFloat(hoverId, startParams.hoverHeight);
+        DEBUG_PRINT("Remote START: hover height set to %.2f m\n", (double)startParams.hoverHeight);
+      }
     }
+    uint32_t maxFlightMs = (startParams.flightDurationSec > 0u)
+                              ? (uint32_t)startParams.flightDurationSec * 1000u
+                              : 0u;   /* 0 = no limit, run the full choreography */
+
+    /* STEP 2 — Countdown (the tune lasts 5 s; LED animates on its task) */
+    DEBUG_PRINT("Countdown\n");
+    signalsLed(LED_PAT_COUNTDOWN);
+    signalsTune(TUNE_COUNTDOWN);
+    waitTuneDone();
+
+    /* STEP 3 — Clear to fly (wait for it to finish so motors are quiet) */
+    DEBUG_PRINT("CLEAR TO FLY\n");
+    signalsTune(TUNE_CLEAR);
+    waitTuneDone();
+
+    /* STEP 4 — Smooth takeoff */
+    signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
+    flyTakeOff();
+
+    /* STEP 5 — Drive forward, avoiding obstacles with the forward ToF
+     * sensor, for maxFlightMs (or indefinitely if 0 — STOP/ESTOP end it).
+     * Then return to the takeoff spot and land. See avoid_flight.c for
+     * the three phases this runs internally. */
+    avoidFlightRun(maxFlightMs);
+
+    /* A tumble/crash is the one failure allowed to end the loop and power
+     * off — the motion calls already bailed out and the supervisor cut the
+     * motors, so flying again without inspecting the drone isn't safe. */
+    if (flyCrashed()) {
+      errorAndShutdown((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
+    }
+
+    signalsLed(LED_PAT_DONE);
+    signalsTune(TUNE_DONE);
+    waitTuneDone();
+
+    DEBUG_PRINT("Landed — back to armed, ready to fly again\n");
+    gAppStatus = APP_STATUS_LANDED;   /* momentary — the loop sets ARMED again immediately */
   }
-  uint32_t maxFlightMs = (startParams.flightDurationSec > 0u)
-                            ? (uint32_t)startParams.flightDurationSec * 1000u
-                            : 0u;   /* 0 = no limit, run the full choreography */
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 2 — Countdown (the tune lasts 5 s; LED animates on its task)   */
-  /* ------------------------------------------------------------------ */
-
-  DEBUG_PRINT("Countdown\n");
-  signalsLed(LED_PAT_COUNTDOWN);
-  signalsTune(TUNE_COUNTDOWN);
-  waitTuneDone();
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 3 — Clear to fly (wait for it to finish so motors are quiet)   */
-  /* ------------------------------------------------------------------ */
-
-  DEBUG_PRINT("CLEAR TO FLY\n");
-  signalsTune(TUNE_CLEAR);
-  waitTuneDone();
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 4 — Smooth takeoff                                            */
-  /* ------------------------------------------------------------------ */
-
-  signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
-  flyTakeOff();
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 5 — Drive forward, avoiding obstacles with the forward ToF     */
-  /*   sensor, for maxFlightMs (or indefinitely if 0 — STOP/ESTOP end    */
-  /*   it). Then return to the takeoff spot and land. See                */
-  /*   avoid_flight.c for the three phases this runs internally.         */
-  /* ------------------------------------------------------------------ */
-
-  avoidFlightRun(maxFlightMs);
-
-  /* If a tumble/crash tripped at any point above, the motion calls already
-   * bailed out (and the supervisor cut the motors). Show the crash code and
-   * power off instead of the celebratory "done" phrase. */
-  if (flyCrashed()) {
-    errorAndShutdown((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
-  }
-
-  signalsLed(LED_PAT_DONE);
-  signalsTune(TUNE_DONE);
-  waitTuneDone();
-
-  DEBUG_PRINT("App done — idle, will power off in %u s\n",
-              (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
-
-  /* Idle for the timeout, then power the drone off to save the battery. */
-  vTaskDelay(M2T(IDLE_SHUTDOWN_MS));
-  DEBUG_PRINT("Idle timeout — shutting down\n");
-  signalsLed(LED_PAT_OFF);
-  systemRequestShutdown();
-  while (1) vTaskDelay(M2T(10000));
 }
 
 /* =========================================================================

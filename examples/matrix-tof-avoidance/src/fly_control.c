@@ -79,7 +79,11 @@ static uint16_t cfgFlyTimeSec = 0u;
 #define RETURN_ARRIVE_TOL     0.15f      /* close enough to home to stop translating [m] */
 #define RETURN_MAX_S          30u        /* safety cap on the drive-home phase [s] */
 #define ROTATE_TOLERANCE_DEG  3.0f
-#define ROTATE_MAX_S          20u        /* safety cap on any in-place rotation [s] */
+/* Worst case is a 180 deg turn. At cfgSpinRate's default 7.5 deg/s that's
+ * 24s — the previous 20s cap could time out BEFORE actually facing home,
+ * leaving flyReturnToBase() flying off in the wrong direction. 35s covers
+ * a full 180 deg turn even if cfgSpinRate is tuned slower than default. */
+#define ROTATE_MAX_S          35u        /* safety cap on any in-place rotation [s] */
 
 /* =========================================================================
  * State
