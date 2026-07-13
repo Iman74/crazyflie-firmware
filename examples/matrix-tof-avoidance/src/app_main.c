@@ -101,7 +101,21 @@ typedef enum {
   PREFLIGHT_FAIL_SENSOR   = 4,  /* front ToF not producing valid frames     */
   PREFLIGHT_FAIL_ESTIMATOR= 5,  /* Kalman position estimate did not converge*/
   PREFLIGHT_FAIL_CANTFLY  = 6,  /* supervisor refuses flight                */
+  PREFLIGHT_FAIL_CRASH    = 7,  /* tumble/crash detected mid-flight         */
+  PREFLIGHT_FAIL_PROPTEST = 8,  /* propeller test failed                    */
 } PreflightResult;
+
+/* Ground-station-visible status, mirrored via the "app" log group below so
+ * the dashboard can show ARMED / FAILED(reason) instead of guessing from
+ * console text. */
+typedef enum {
+  APP_STATUS_CHECKING = 0,   /* preflight/health tests still running       */
+  APP_STATUS_ARMED     = 1,  /* checks passed, waiting for remote START    */
+  APP_STATUS_FAILED    = 2,  /* a check failed — see gFailReason           */
+} AppStatus;
+
+static uint8_t gAppStatus = APP_STATUS_CHECKING;
+static uint8_t gFailReason = 0;
 
 /* =========================================================================
  * Feedback helpers — thin wrappers over the independent signals module.
@@ -124,6 +138,8 @@ static void errorAndShutdown(uint8_t code)
 {
   DEBUG_PRINT("FATAL: error code %u — blink/beep code, power off in %us\n",
               code, (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
+  gFailReason = code;
+  gAppStatus  = APP_STATUS_FAILED;
   signalsErrorCode(code);
   signalsLed(LED_PAT_ERROR);
   signalsTune(TUNE_ERROR);                   /* repeats on its own task */
@@ -406,7 +422,7 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
 
   if (!runHealthTests()) {
-    errorAndShutdown(8);   /* code 8 = propeller test failed — does not return */
+    errorAndShutdown((uint8_t)PREFLIGHT_FAIL_PROPTEST);   /* does not return */
   }
 
   /* ------------------------------------------------------------------ */
@@ -419,6 +435,7 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
 
   DEBUG_PRINT("Armed — waiting for remote START command...\n");
+  gAppStatus = APP_STATUS_ARMED;
   signalsLed(LED_PAT_WAITING);
 
   AppStartParams startParams;
@@ -548,7 +565,7 @@ void appMain(void)
    * bailed out (and the supervisor cut the motors). Show the crash code and
    * power off instead of the celebratory "done" phrase. */
   if (flyCrashed()) {
-    errorAndShutdown(7);                        /* code 7 = crash — does not return */
+    errorAndShutdown((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
   }
 
   signalsLed(LED_PAT_DONE);
@@ -565,3 +582,13 @@ void appMain(void)
   systemRequestShutdown();
   while (1) vTaskDelay(M2T(10000));
 }
+
+/* =========================================================================
+ * Logging — lets the dashboard show ARMED / FAILED(reason) instead of
+ * parsing console text.
+ * ========================================================================= */
+
+LOG_GROUP_START(app)
+LOG_ADD(LOG_UINT8, armed,      &gAppStatus)
+LOG_ADD(LOG_UINT8, failReason, &gFailReason)
+LOG_GROUP_STOP(app)
