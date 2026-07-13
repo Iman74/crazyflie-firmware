@@ -67,7 +67,7 @@ static uint16_t cfgFlyTimeSec = 0u;
 /* Must match avoid_flight.c's AVOID_RATE_HZ — this is the rate
  * flyApplyCommand() is actually called at, and it's what the
  * acceleration-limit math below (maxAccStep/maxDecStep) assumes. */
-#define TOF_PERIOD_S       (1.0f / 7.0f)
+#define TOF_PERIOD_S       (1.0f / 2.0f)
 
 #define STEP_MS            20u           /* 50 Hz setpoint stream            */
 #define STEP_S             (STEP_MS / 1000.0f)

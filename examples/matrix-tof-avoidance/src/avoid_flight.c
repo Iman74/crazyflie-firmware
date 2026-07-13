@@ -10,11 +10,14 @@
  *   3. LAND — reuses fly_control's normal landing (yaw fixed at the ground).
  *
  * The obstacle-avoidance decision (tof_process.c: threshold, blob-detect,
- * decide()) runs at AVOID_RATE_HZ, deliberately slower than the sensor's own
- * 15 Hz output (matrix_tof_deck.c) — the sensor keeps streaming every frame
- * for a smooth GUI view, but re-running the CPU-heavier decision logic that
- * often is unnecessary: at cfgMaxVx=0.4 m/s the drone moves under 6 cm
- * between decisions here, well inside the disReact..disStop reaction band.
+ * decide()) runs at AVOID_RATE_HZ, deliberately much slower than the
+ * sensor's own 15 Hz output (matrix_tof_deck.c) — the sensor keeps
+ * streaming every frame for a smooth GUI view, but re-running the
+ * CPU-heavier decision logic that often is unnecessary for a slow demo
+ * flight. At AVOID_RATE_HZ=2 and cfgMaxVx=0.4 m/s, the drone covers at most
+ * ~20cm between decisions — about a fifth of the disReact..disStop (1400 to
+ * 400mm) reaction band, so it still gets several updates while crossing it.
+ * Push cfgMaxVx down further if you also raise this rate's period.
  * fly_control.c's TOF_PERIOD_S must be kept equal to 1/AVOID_RATE_HZ — it's
  * the real call period the acceleration-limit math there assumes.
  *
@@ -35,7 +38,7 @@
 #include "fly_control.h"
 #include "avoid_flight.h"
 
-#define AVOID_RATE_HZ    7u   /* keep in sync with fly_control.c's TOF_PERIOD_S */
+#define AVOID_RATE_HZ    2u   /* keep in sync with fly_control.c's TOF_PERIOD_S */
 #define AVOID_PERIOD_MS  (1000u / AVOID_RATE_HZ)
 
 void avoidFlightRun(uint32_t durationMs)
