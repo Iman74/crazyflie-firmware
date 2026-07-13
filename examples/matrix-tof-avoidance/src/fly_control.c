@@ -44,11 +44,13 @@ static float cfgSpinRate     = 7.5f;    /* yaw rate [deg/s] — very slow on pur
 static float cfgSpinAngle    = 90.0f;   /* how far each "spin" turns [deg]    */
 static float cfgStartHeight  = 0.10f;   /* first liftoff height [m]         */
 
-/* Legacy avoidance params (flyApplyCommand) — kept for that mode. */
-static float cfgMaxVx        = 1.0f;
-static float cfgMaxYawRate   = 60.f;
-static float cfgMaxVz        = 0.5f;
-static float cfgMaxAx        = 1.0f;
+/* Forward-avoid flight params (flyApplyCommand). This is a stability demo,
+ * not a speed demo — kept deliberately gentle. cfgMaxNegAx stays high: fast
+ * braking in front of an obstacle is a safety feature, not a "speed" knob. */
+static float cfgMaxVx        = 0.4f;
+static float cfgMaxYawRate   = 30.f;
+static float cfgMaxVz        = 0.3f;
+static float cfgMaxAx        = 0.6f;
 static float cfgMaxNegAx     = 10.0f;
 static float cfgHeightBand   = 0.05f;
 static float cfgHeightCorr   = 0.05f;
@@ -61,13 +63,23 @@ static uint16_t cfgFlyTimeSec = 0u;
 #define MAX_HEIGHT         1.6f
 #define MIN_HEIGHT         0.1f
 #define LANDING_HEIGHT     0.07f
-#define TOF_PERIOD_S       (1.0f / 15.0f)
+
+/* Must match avoid_flight.c's AVOID_RATE_HZ — this is the rate
+ * flyApplyCommand() is actually called at, and it's what the
+ * acceleration-limit math below (maxAccStep/maxDecStep) assumes. */
+#define TOF_PERIOD_S       (1.0f / 7.0f)
 
 #define STEP_MS            20u           /* 50 Hz setpoint stream            */
 #define STEP_S             (STEP_MS / 1000.0f)
 #define SETTLE_MS          400u
 #define PRELAND_DELAY_MS   500u
-#define RETURN_SPEED       0.5f          /* straight-line return speed [m/s] */
+
+#define RETURN_SPEED          0.3f       /* slow forward-flight speed home [m/s] */
+#define RETURN_TRANSIT_HEIGHT 0.35f      /* low, controlled height for the return leg [m] */
+#define RETURN_ARRIVE_TOL     0.15f      /* close enough to home to stop translating [m] */
+#define RETURN_MAX_S          30u        /* safety cap on the drive-home phase [s] */
+#define ROTATE_TOLERANCE_DEG  3.0f
+#define ROTATE_MAX_S          20u        /* safety cap on any in-place rotation [s] */
 
 /* =========================================================================
  * State
@@ -205,6 +217,43 @@ static bool flyControlGuard(void)
   }
 
   return false;
+}
+
+/* Signed shortest angular difference target-current, wrapped to [-180,180]. */
+static float angleDiffDeg(float targetDeg, float currentDeg)
+{
+  float d = fmodf(targetDeg - currentDeg + 540.f, 360.f) - 180.f;
+  return d;
+}
+
+/* Rotate in place (position held at x/y/z) until facing targetYawDeg, within
+ * ROTATE_TOLERANCE_DEG. Used by flyReturnToBase() to aim at home and then
+ * restore the original takeoff heading. Returns false if flyControlGuard()
+ * took over (crash/STOP/ESTOP) — caller should stop what it was doing. */
+static bool rotateToYaw(float targetYawDeg, float x, float y, float z)
+{
+  uint32_t maxSteps = (ROTATE_MAX_S * 1000u) / STEP_MS;
+
+  for (uint32_t i = 0; i < maxSteps; i++) {
+    if (flyControlGuard()) return false;
+
+    float curYaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+    float diff   = angleDiffDeg(targetYawDeg, curYaw);
+    if (fabsf(diff) <= ROTATE_TOLERANCE_DEG) break;
+
+    float rate = (diff > 0.f) ? cfgSpinRate : -cfgSpinRate;
+    sendSpinSetpoint(x, y, z, rate);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  /* Stop the rotation and settle */
+  uint32_t settleSteps = (SETTLE_MS / STEP_MS);
+  for (uint32_t i = 0; i < settleSteps; i++) {
+    if (flyControlGuard()) return false;
+    sendSpinSetpoint(x, y, z, 0.f);
+    vTaskDelay(M2T(STEP_MS));
+  }
+  return true;
 }
 
 /* =========================================================================
@@ -418,6 +467,18 @@ void flyLand(void)
   DEBUG_PRINT("Landed\n");
 }
 
+/*
+ * Return-to-base, four deliberate phases (replaces the old single-shot
+ * straight-line teleport, which felt fast and uncontrolled):
+ *   1. Descend to a low, controlled transit height first.
+ *   2. Rotate in place to face home (nose points at holdX/holdY).
+ *   3. Fly forward, slowly, until close to home — no sideways/backward
+ *      motion, just a normal slow cruise now that it's aimed correctly.
+ *   4. Rotate back to the original takeoff heading.
+ * No obstacle avoidance on this leg — v1 only has a forward sensor, and by
+ * phase 3 it IS facing forward along the return path, but this still trusts
+ * position control/open space rather than re-running avoidance.
+ */
 void flyReturnToBase(void)
 {
   if (state != FLY_STATE_FLYING) return;
@@ -426,28 +487,46 @@ void flyReturnToBase(void)
   memset(&pos, 0, sizeof(pos));
   estimatorKalmanGetEstimatedPos(&pos);
 
-  float dx   = holdX - pos.x;
-  float dy   = holdY - pos.y;
-  float dist = sqrtf(dx * dx + dy * dy);
-  DEBUG_PRINT("Returning to base: %.2f m away\n", (double)dist);
+  float dist = sqrtf((holdX - pos.x) * (holdX - pos.x) + (holdY - pos.y) * (holdY - pos.y));
+  DEBUG_PRINT("Return: %.2f m from base\n", (double)dist);
 
-  /* Straight-line smooth return at the current height, yaw left free (same
-   * reasoning as flyLand(): only position matters on the way back). No
-   * obstacle avoidance here — v1 only has a forward sensor, which is
-   * useless facing away from the return direction; trusts position control
-   * to retrace the same open space it just flew through. */
-  uint32_t steps = (uint32_t)((dist / RETURN_SPEED) / STEP_S);
-  if (steps < 1u) steps = 1u;
+  /* ---- 1. Descend to a low transit height ---------------------------- */
+  float transitH = (RETURN_TRANSIT_HEIGHT < currentH) ? RETURN_TRANSIT_HEIGHT : currentH;
+  if (transitH < MIN_HEIGHT) transitH = MIN_HEIGHT;
 
-  for (uint32_t i = 1; i <= steps; i++) {
+  DEBUG_PRINT("Return: descending to %.2f m\n", (double)transitH);
+  {
+    float dz = cfgLandSpeed * STEP_S;
+    for (float z = currentH; z > transitH; z -= dz) {
+      if (flyControlGuard()) return;
+      float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+      sendPositionSetpoint(pos.x, pos.y, z, yawNow);
+      vTaskDelay(M2T(STEP_MS));
+    }
+    currentH = transitH;
+  }
+
+  /* ---- 2. Rotate to face home ------------------------------------------ */
+  estimatorKalmanGetEstimatedPos(&pos);
+  float bearingDeg = atan2f(holdY - pos.y, holdX - pos.x) * (180.f / (float)M_PI);
+  DEBUG_PRINT("Return: rotating to face home (bearing %.0f deg)\n", (double)bearingDeg);
+  if (!rotateToYaw(bearingDeg, pos.x, pos.y, currentH)) return;
+
+  /* ---- 3. Fly home slowly, facing forward ------------------------------ */
+  DEBUG_PRINT("Return: flying home at %.2f m/s\n", (double)RETURN_SPEED);
+  uint32_t maxSteps = (RETURN_MAX_S * 1000u) / STEP_MS;
+  for (uint32_t i = 0; i < maxSteps; i++) {
     if (flyControlGuard()) return;
-    float t = (float)i / (float)steps;
-    float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
-    sendPositionSetpoint(pos.x + dx * t, pos.y + dy * t, currentH, yawNow);
+
+    estimatorKalmanGetEstimatedPos(&pos);
+    float remaining = sqrtf((holdX - pos.x) * (holdX - pos.x) + (holdY - pos.y) * (holdY - pos.y));
+    if (remaining <= RETURN_ARRIVE_TOL) break;
+
+    sendVelocitySetpoint(RETURN_SPEED, 0.f, currentH, 0.f);  /* body-frame forward, no yaw drift */
     vTaskDelay(M2T(STEP_MS));
   }
 
-  /* Settle at home before landing takes over */
+  /* Settle precisely over home before rotating back */
   uint32_t settleSteps = (SETTLE_MS / STEP_MS);
   for (uint32_t i = 0; i < settleSteps; i++) {
     if (flyControlGuard()) return;
@@ -455,6 +534,10 @@ void flyReturnToBase(void)
     sendPositionSetpoint(holdX, holdY, currentH, yawNow);
     vTaskDelay(M2T(STEP_MS));
   }
+
+  /* ---- 4. Rotate back to the original takeoff heading ------------------- */
+  DEBUG_PRINT("Return: rotating back to takeoff heading\n");
+  if (!rotateToYaw(takeoffYaw, holdX, holdY, currentH)) return;
 
   DEBUG_PRINT("Arrived back at base\n");
 }

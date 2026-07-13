@@ -2,12 +2,21 @@
  * avoid_flight.c: v1 autonomous flight sequence.
  *
  * Three phases, run back-to-back:
- *   1. FORWARD + AVOID — drive forward at the ToF frame rate (15 Hz), letting
- *      tof_process.c's decide() steer around obstacles, for durationMs (or
- *      indefinitely if 0) or until STOP/ESTOP/crash lands the drone early.
- *   2. RETURN TO BASE — straight-line flight back to the takeoff x/y (no
- *      avoidance — see flyReturnToBase()'s comment for why).
+ *   1. FORWARD + AVOID — drive forward, letting tof_process.c's decide()
+ *      steer around obstacles, for durationMs (or indefinitely if 0) or
+ *      until STOP/ESTOP/crash lands the drone early.
+ *   2. RETURN TO BASE — descend low, turn to face home, drive back slowly,
+ *      turn back to the takeoff heading (see flyReturnToBase()).
  *   3. LAND — reuses fly_control's normal landing (yaw fixed at the ground).
+ *
+ * The obstacle-avoidance decision (tof_process.c: threshold, blob-detect,
+ * decide()) runs at AVOID_RATE_HZ, deliberately slower than the sensor's own
+ * 15 Hz output (matrix_tof_deck.c) — the sensor keeps streaming every frame
+ * for a smooth GUI view, but re-running the CPU-heavier decision logic that
+ * often is unnecessary: at cfgMaxVx=0.4 m/s the drone moves under 6 cm
+ * between decisions here, well inside the disReact..disStop reaction band.
+ * fly_control.c's TOF_PERIOD_S must be kept equal to 1/AVOID_RATE_HZ — it's
+ * the real call period the acceleration-limit math there assumes.
  *
  * Each phase checks flyGetState() before starting the next: if fly_control's
  * own guard already landed the drone (crash, remote STOP, remote ESTOP),
@@ -26,7 +35,7 @@
 #include "fly_control.h"
 #include "avoid_flight.h"
 
-#define AVOID_RATE_HZ    15u
+#define AVOID_RATE_HZ    7u   /* keep in sync with fly_control.c's TOF_PERIOD_S */
 #define AVOID_PERIOD_MS  (1000u / AVOID_RATE_HZ)
 
 void avoidFlightRun(uint32_t durationMs)
