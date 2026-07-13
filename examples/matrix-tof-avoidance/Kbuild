@@ -10,3 +10,4 @@ obj-y += src/fly_control.o
 obj-y += src/signals.o
 obj-y += src/tof_stream.o
 obj-y += src/cmd_link.o
+obj-y += src/avoid_flight.o

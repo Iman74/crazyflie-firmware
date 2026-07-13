@@ -70,6 +70,7 @@
 #include "fly_control.h"
 #include "tof_stream.h"
 #include "cmd_link.h"
+#include "avoid_flight.h"
 
 /* =========================================================================
  * Configuration
@@ -493,73 +494,14 @@ void appMain(void)
   signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
   flyTakeOff();
 
-  /* A remote START flightDurationSec caps the choreography: once elapsed,
-   * remaining phases are skipped and step 11 lands normally. STOP/ESTOP
-   * are handled independently, inside fly_control's own per-step guard —
-   * this only covers the "let it fly for N seconds" case. */
-  uint32_t flightStartTick = xTaskGetTickCount();
-  #define FLIGHT_TIME_UP() \
-    (maxFlightMs > 0u && (xTaskGetTickCount() - flightStartTick) >= pdMS_TO_TICKS(maxFlightMs))
-
   /* ------------------------------------------------------------------ */
-  /* STEP 5 — Climb until ceiling detected OR reach max height         */
+  /* STEP 5 — Drive forward, avoiding obstacles with the forward ToF     */
+  /*   sensor, for maxFlightMs (or indefinitely if 0 — STOP/ESTOP end    */
+  /*   it). Then return to the takeoff spot and land. See                */
+  /*   avoid_flight.c for the three phases this runs internally.         */
   /* ------------------------------------------------------------------ */
 
-  if (!FLIGHT_TIME_UP()) {
-    flyClimbToCeiling();
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 6 — Spin 360° at ceiling or max height                       */
-  /* ------------------------------------------------------------------ */
-
-  if (!FLIGHT_TIME_UP()) {
-    flySpin360();
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 7 — Descend to mid height (half of current)                  */
-  /* ------------------------------------------------------------------ */
-
-  if (!FLIGHT_TIME_UP()) {
-    float maxClimbHeight = flyGetCurrentHeight();
-    float midHeight = maxClimbHeight * 0.5f;
-    DEBUG_PRINT("Descending to mid height: %.2f m\n", (double)midHeight);
-    flyGoToHeight(midHeight);
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 8 — Spin 360° at mid height                                  */
-  /* ------------------------------------------------------------------ */
-
-  if (!FLIGHT_TIME_UP()) {
-    flySpin360();
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 9 — Descend to 0.6m (or ground detection)                    */
-  /* ------------------------------------------------------------------ */
-
-  if (!FLIGHT_TIME_UP()) {
-    DEBUG_PRINT("Descending to 0.6m for final spin...\n");
-    flyGoToHeight(0.6f);
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 10 — Spin 360° if ground detected, then land                 */
-  /* ------------------------------------------------------------------ */
-
-  if (!FLIGHT_TIME_UP()) {
-    flySpinIfGroundDetected();
-  }
-
-  #undef FLIGHT_TIME_UP
-
-  /* ------------------------------------------------------------------ */
-  /* STEP 11 — Slow, smooth landing                                    */
-  /* ------------------------------------------------------------------ */
-
-  flyLand();
+  avoidFlightRun(maxFlightMs);
 
   /* If a tumble/crash tripped at any point above, the motion calls already
    * bailed out (and the supervisor cut the motors). Show the crash code and

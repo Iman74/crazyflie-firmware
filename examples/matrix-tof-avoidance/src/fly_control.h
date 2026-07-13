@@ -51,6 +51,13 @@ void flyGoToHeight(float targetHeight);
 void flyLand(void);
 
 /**
+ * Fly a straight line back to the takeoff x/y at the current height. No
+ * obstacle avoidance on the way back (v1: only the forward sensor exists).
+ * Blocks until arrived and settled. No-op unless currently FLY_STATE_FLYING.
+ */
+void flyReturnToBase(void);
+
+/**
  * Check if ground has been detected. If yes, spin 360° before landing.
  * Called just before landing to celebrate reaching the ground.
  */

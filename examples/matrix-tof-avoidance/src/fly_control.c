@@ -67,6 +67,7 @@ static uint16_t cfgFlyTimeSec = 0u;
 #define STEP_S             (STEP_MS / 1000.0f)
 #define SETTLE_MS          400u
 #define PRELAND_DELAY_MS   500u
+#define RETURN_SPEED       0.5f          /* straight-line return speed [m/s] */
 
 /* =========================================================================
  * State
@@ -417,6 +418,47 @@ void flyLand(void)
   DEBUG_PRINT("Landed\n");
 }
 
+void flyReturnToBase(void)
+{
+  if (state != FLY_STATE_FLYING) return;
+
+  point_t pos;
+  memset(&pos, 0, sizeof(pos));
+  estimatorKalmanGetEstimatedPos(&pos);
+
+  float dx   = holdX - pos.x;
+  float dy   = holdY - pos.y;
+  float dist = sqrtf(dx * dx + dy * dy);
+  DEBUG_PRINT("Returning to base: %.2f m away\n", (double)dist);
+
+  /* Straight-line smooth return at the current height, yaw left free (same
+   * reasoning as flyLand(): only position matters on the way back). No
+   * obstacle avoidance here — v1 only has a forward sensor, which is
+   * useless facing away from the return direction; trusts position control
+   * to retrace the same open space it just flew through. */
+  uint32_t steps = (uint32_t)((dist / RETURN_SPEED) / STEP_S);
+  if (steps < 1u) steps = 1u;
+
+  for (uint32_t i = 1; i <= steps; i++) {
+    if (flyControlGuard()) return;
+    float t = (float)i / (float)steps;
+    float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+    sendPositionSetpoint(pos.x + dx * t, pos.y + dy * t, currentH, yawNow);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  /* Settle at home before landing takes over */
+  uint32_t settleSteps = (SETTLE_MS / STEP_MS);
+  for (uint32_t i = 0; i < settleSteps; i++) {
+    if (flyControlGuard()) return;
+    float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+    sendPositionSetpoint(holdX, holdY, currentH, yawNow);
+    vTaskDelay(M2T(STEP_MS));
+  }
+
+  DEBUG_PRINT("Arrived back at base\n");
+}
+
 void flySpinIfGroundDetected(void)
 {
   if (state != FLY_STATE_FLYING) return;
@@ -460,6 +502,7 @@ void flyAbort(void)
 FlyState flyApplyCommand(FlyCommand cmd)
 {
   if (state != FLY_STATE_FLYING) return state;
+  if (flyControlGuard()) return state;   /* crash / remote STOP / remote ESTOP */
 
   /* Auto-land conditions */
   bool timeout = (cfgFlyTimeSec > 0u) &&
