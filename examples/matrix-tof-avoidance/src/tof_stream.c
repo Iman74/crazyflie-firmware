@@ -29,10 +29,30 @@
 #define STREAM_RATE_HZ         15u
 #define STREAM_PERIOD_MS       (1000u / STREAM_RATE_HZ)
 
-#define ZONES_PER_PACKET       13u   /* 26 data bytes; fits CRTP_MAX_DATA_SIZE */
+#define ZONES_PER_PACKET       13u   /* 26 data bytes (int16 mm); fits CRTP_MAX_DATA_SIZE */
+
+/* Full mm precision, unmodified — except -1 replaces the raw reading when
+ * the zone has no valid target. Never forward the chip's raw distance_mm
+ * for an invalid zone: it commonly keeps reporting a similar low-confidence
+ * value frame after frame (nothing about the scene gives its filter new
+ * information), which looked like a "frozen" pixel to the ground station
+ * before this sentinel existed. -1 lets the GUI render it as an explicit
+ * "unknown" instead of misreading stale/noisy data as a real distance. */
+static int16_t encodeZoneMm(const MatrixTofFrame *frame, uint8_t idx)
+{
+  bool valid = (frame->target_status[idx] == 5u || frame->target_status[idx] == 9u) &&
+               (frame->nb_target[idx] == 1u) &&
+               (frame->distance_mm[idx] > 0);
+  return valid ? frame->distance_mm[idx] : (int16_t)-1;
+}
 
 static void sendFrame(uint8_t sensorId, const MatrixTofFrame *frame, uint8_t seq)
 {
+  int16_t encoded[MATRIX_TOF_ZONES];
+  for (uint8_t i = 0; i < MATRIX_TOF_ZONES; i++) {
+    encoded[i] = encodeZoneMm(frame, i);
+  }
+
   for (uint8_t offset = 0; offset < MATRIX_TOF_ZONES; offset += ZONES_PER_PACKET) {
     uint8_t count = MATRIX_TOF_ZONES - offset;
     if (count > ZONES_PER_PACKET) {
@@ -44,7 +64,7 @@ static void sendFrame(uint8_t sensorId, const MatrixTofFrame *frame, uint8_t seq
     pk.data[0] = sensorId;
     pk.data[1] = seq;
     pk.data[2] = offset;
-    memcpy(&pk.data[3], &frame->distance_mm[offset], (size_t)count * sizeof(int16_t));
+    memcpy(&pk.data[3], &encoded[offset], (size_t)count * sizeof(int16_t));
     pk.size = (uint8_t)(3u + count * sizeof(int16_t));
 
     crtpSendPacket(&pk);
