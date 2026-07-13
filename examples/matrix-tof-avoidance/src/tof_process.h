@@ -66,3 +66,13 @@ bool tofGetGroundDetected(void);
  * choreography does not otherwise call tofProcessFrame()).
  */
 void tofUpdateDetection(void);
+
+/**
+ * Cheap emergency-braking check: true if anything in the direct-ahead zone
+ * is closer than disStop. No thresholding/blob-detection/DFS — just a
+ * minimum-distance scan over a handful of cells, safe to call every sensor
+ * frame (15 Hz) even though tofProcessFrame()'s full decision only runs at
+ * a couple Hz. Shares the disStop param with the full decision, so a hit
+ * here means the slow decision would have called for a hard stop too.
+ */
+bool tofFastStopCheck(const MatrixTofFrame *frame);

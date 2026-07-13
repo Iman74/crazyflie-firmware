@@ -627,6 +627,15 @@ FlyState flyApplyCommand(FlyCommand cmd)
   return state;
 }
 
+void flyEmergencyBrake(void)
+{
+  if (state != FLY_STATE_FLYING) return;
+  if (flyControlGuard()) return;   /* crash / remote STOP / remote ESTOP takes priority */
+
+  sendVelocitySetpoint(0.f, 0.f, currentH, 0.f);
+  prevVx = 0.f;   /* next flyApplyCommand() ramps up cleanly from a stop */
+}
+
 FlyState flyGetState(void)
 {
   return (FlyState)state;

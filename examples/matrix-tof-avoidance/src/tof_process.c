@@ -152,6 +152,41 @@ void tofUpdateDetection(void)
 }
 
 /* =========================================================================
+ * Fast emergency-braking check — no thresholding grid, no DFS, no feature
+ * extraction. Just the minimum valid distance in DRONE_ZONE, so it's cheap
+ * enough to run every sensor frame (15 Hz) as a fast reflex layered on top
+ * of the slower full decide() (a couple Hz). Shares disStop with the full
+ * decision on purpose: this is the same "something's dangerously close"
+ * condition, just checked far more often.
+ * ========================================================================= */
+
+bool tofFastStopCheck(const MatrixTofFrame *frame)
+{
+  uint16_t minD = UINT16_MAX;
+
+  for (uint8_t r = DRONE_ZONE.r0; r <= DRONE_ZONE.r1; r++) {
+    for (uint8_t c = DRONE_ZONE.c0; c <= DRONE_ZONE.c1; c++) {
+      uint8_t idx = (uint8_t)(r * TOF_COLS + c);
+      bool valid = (frame->target_status[idx] == 5u || frame->target_status[idx] == 9u) &&
+                   (frame->nb_target[idx] == 1u);
+      if (valid && frame->distance_mm[idx] > 0 && (uint16_t)frame->distance_mm[idx] < minD) {
+        minD = (uint16_t)frame->distance_mm[idx];
+      }
+    }
+  }
+
+  bool stop = minD < disStop;
+
+  static bool prevStop = false;
+  if (stop != prevStop) {
+    DEBUG_PRINT("fast-stop %s (minDist=%u mm)\n", stop ? "ENGAGED" : "cleared", (unsigned)minD);
+    prevStop = stop;
+  }
+
+  return stop;
+}
+
+/* =========================================================================
  * DFS connected-component labelling
  * ========================================================================= */
 

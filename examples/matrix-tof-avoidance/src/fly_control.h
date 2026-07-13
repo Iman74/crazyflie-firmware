@@ -51,9 +51,11 @@ void flyGoToHeight(float targetHeight);
 void flyLand(void);
 
 /**
- * Fly a straight line back to the takeoff x/y at the current height. No
- * obstacle avoidance on the way back (v1: only the forward sensor exists).
- * Blocks until arrived and settled. No-op unless currently FLY_STATE_FLYING.
+ * Return to the takeoff spot: descend to a low transit height, rotate to
+ * face home, cruise back slowly, then rotate back to the original takeoff
+ * heading. No obstacle avoidance on the way back (v1: only the forward
+ * sensor exists). Blocks until arrived and settled. No-op unless currently
+ * FLY_STATE_FLYING.
  */
 void flyReturnToBase(void);
 
@@ -69,6 +71,17 @@ void flySpinIfGroundDetected(void);
  * @return current FlyState (changes to IDLE if auto-land triggered)
  */
 FlyState flyApplyCommand(FlyCommand cmd);
+
+/**
+ * Immediately zero forward velocity (hard stop, current height/yaw held) —
+ * bypasses flyApplyCommand()'s acceleration-limit smoothing entirely, for
+ * a fast reflex layered on top of the normal decision rate. Resets the
+ * accel-limiter's internal state so the next flyApplyCommand() ramps up
+ * cleanly from a stop rather than fighting stale velocity history.
+ * No-op unless currently FLY_STATE_FLYING (also respects the same crash/
+ * STOP/ESTOP guard as every other motion primitive).
+ */
+void flyEmergencyBrake(void);
 
 /** Returns the current flight state. */
 FlyState flyGetState(void);
