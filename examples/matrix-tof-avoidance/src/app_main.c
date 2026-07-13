@@ -88,9 +88,10 @@
 #define EST_TIMEOUT_MS       10000u  /* give up if it never settles          */
 #define EST_SAMPLE_MS        100u
 
-/* After the app reaches a terminal state (error, or idle after landing) the
- * drone powers itself off after this timeout to save the battery. */
-#define IDLE_SHUTDOWN_MS  20000u
+/* How many times the error LED/beep pattern repeats before going quiet.
+ * The drone stays powered on afterward (see errorAndIdle()) so it can be
+ * inspected/debugged on the bench without a physical power cycle. */
+#define ERROR_REPEAT_COUNT  3u
 
 /* Preflight gate result. The numeric value doubles as the number of error
  * beeps emitted, so a failure can be diagnosed by ear without a console. */
@@ -134,25 +135,27 @@ static void waitTuneDone(void)
   }
 }
 
-/* Show the error code (red blinks + audible beeps) for the shutdown timeout,
- * then power off. This is the one case allowed to power itself off — a
- * genuine failure (preflight/health check failed, or a crash). Success
- * paths never do this; see the end of appMain(). Does not return. */
-static void errorAndShutdown(uint8_t code)
+/* Show the error code (red blinks + audible beeps) for exactly
+ * ERROR_REPEAT_COUNT repeats, then go quiet and idle. Never powers off —
+ * stays on so it can be inspected/debugged on the bench without needing a
+ * physical power cycle. gAppStatus stays APP_STATUS_FAILED afterward, so
+ * the ground station's ARM STATUS keeps showing FAILED(reason) even once
+ * the LED/beep has gone quiet. Does not return. */
+static void errorAndIdle(uint8_t code)
 {
-  DEBUG_PRINT("FATAL: error code %u — blink/beep code, power off in %us\n",
-              code, (unsigned)(IDLE_SHUTDOWN_MS / 1000u));
+  DEBUG_PRINT("FATAL: error code %u — signalling %u times, then idle (staying powered on)\n",
+              code, (unsigned)ERROR_REPEAT_COUNT);
   gFailReason = code;
   gAppStatus  = APP_STATUS_FAILED;
   signalsErrorCode(code);
   signalsLed(LED_PAT_ERROR);
   signalsTune(TUNE_ERROR);                   /* repeats on its own task */
 
-  vTaskDelay(M2T(IDLE_SHUTDOWN_MS));
-  DEBUG_PRINT("Error timeout — shutting down\n");
+  vTaskDelay(M2T(signalsErrorCycleMs() * ERROR_REPEAT_COUNT));
+
+  DEBUG_PRINT("Error signalled %u times — idle, staying powered on\n", (unsigned)ERROR_REPEAT_COUNT);
   signalsTune(TUNE_NONE);
   signalsLed(LED_PAT_OFF);
-  systemRequestShutdown();
   while (1) vTaskDelay(M2T(10000));
 }
 
@@ -392,12 +395,13 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
   /* STEP 1 — Preflight safety gate                                      */
   /*   Charger, battery, orientation, front sensor, estimator, canFly.   */
-  /*   Any failure → error code (red blinks + beeps) then power off.     */
+  /*   Any failure → error code (red blinks + beeps, 3x) then idle — the  */
+  /*   drone stays powered on so it can be inspected without a power cycle.*/
   /* ------------------------------------------------------------------ */
 
   PreflightResult pf = preflightCheck();
   if (pf != PREFLIGHT_OK) {
-    errorAndShutdown((uint8_t)pf);   /* does not return */
+    errorAndIdle((uint8_t)pf);   /* does not return */
   }
 
   /* Cap how fast the drone is allowed to move vertically. This limits the
@@ -426,7 +430,7 @@ void appMain(void)
   /* ------------------------------------------------------------------ */
 
   if (!runHealthTests()) {
-    errorAndShutdown((uint8_t)PREFLIGHT_FAIL_PROPTEST);   /* does not return */
+    errorAndIdle((uint8_t)PREFLIGHT_FAIL_PROPTEST);   /* does not return */
   }
 
   /* ------------------------------------------------------------------ */
@@ -488,7 +492,7 @@ void appMain(void)
      * off — the motion calls already bailed out and the supervisor cut the
      * motors, so flying again without inspecting the drone isn't safe. */
     if (flyCrashed()) {
-      errorAndShutdown((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
+      errorAndIdle((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
     }
 
     signalsLed(LED_PAT_DONE);

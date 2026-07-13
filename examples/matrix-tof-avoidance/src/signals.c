@@ -68,8 +68,13 @@ static const Note tuneDone[] = {
   {C5,100},{0,60}, {E5,100},{0,60}, {G5,100},{0,60}, {C6,100},{0,60},
   {E6,100},{0,60}, {G6,260},{0,300}, {0,0}
 };
-/* One error beep; soundTask repeats it gCode times then gaps and loops. */
+/* One error beep; soundTask repeats it gCode times then gaps and loops.
+ * ERROR_BEEP_MS must match the total duration of tuneErrorBeep's notes
+ * (120+150) — signalsErrorCycleMs() uses it to compute a whole repeat's
+ * length without re-deriving it from the Note table. */
 static const Note tuneErrorBeep[] = { {A4,120},{0,150}, {0,0} };
+#define ERROR_BEEP_MS 270u
+#define ERROR_GAP_MS  1200u
 
 /* Hold one note for ms milliseconds.
  *
@@ -123,7 +128,7 @@ static void soundTask(void *arg)
         for (uint8_t i = 0; i < gCode; i++) {
           playSeq(tuneErrorBeep);
         }
-        vTaskDelay(M2T(1200));
+        vTaskDelay(M2T(ERROR_GAP_MS));
         continue;                 /* error repeats — never auto-clears */
       default:
         break;
@@ -229,4 +234,9 @@ void signalsErrorCode(uint8_t code)
 bool signalsTuneBusy(void)
 {
   return gTuneBusy;
+}
+
+uint32_t signalsErrorCycleMs(void)
+{
+  return (uint32_t)gCode * ERROR_BEEP_MS + ERROR_GAP_MS;
 }

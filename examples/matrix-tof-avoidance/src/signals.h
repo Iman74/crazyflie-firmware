@@ -50,5 +50,14 @@ void signalsTune(Tune tune);
 /** Set the error code = number of red blinks / error beeps (1..9). */
 void signalsErrorCode(uint8_t code);
 
+/**
+ * Duration in ms of one full TUNE_ERROR repeat cycle at the current error
+ * code (set via signalsErrorCode()) — the beeps plus the trailing gap.
+ * Lets a caller wait for an exact number of repeats (TUNE_ERROR itself
+ * repeats forever until changed) without duplicating signals.c's timing
+ * constants.
+ */
+uint32_t signalsErrorCycleMs(void);
+
 /** True while a tune is sounding. Gate takeoff on this so motors are quiet. */
 bool signalsTuneBusy(void);
