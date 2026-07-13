@@ -26,6 +26,8 @@
 #include "pm.h"
 #include "debug.h"
 
+#include "cmd_link.h"
+
 #define DEBUG_MODULE "FLYCTL"
 
 /* =========================================================================
@@ -145,7 +147,7 @@ static void sendSpinSetpoint(float x, float y, float z, float yawRate)
  * The firmware supervisor already cuts the motors the instant it detects a
  * tumble/crash (it returns false from supervisorAreMotorsAllowedToRun(), so
  * the stabilizer calls motorsStop()). This guard lets the choreography react
- * just as fast: every motion loop calls flyCrashGuard() each step; on a crash
+ * just as fast: every motion loop calls flyControlGuard() each step; on a crash
  * it relaxes our setpoint priority, marks the flight aborted, and returns true
  * so the loop bails out immediately instead of fighting a downed drone.
  * ========================================================================= */
@@ -156,9 +158,16 @@ bool flyCrashed(void)
   return gCrashed;
 }
 
-static bool flyCrashGuard(void)
+/* Checked every step of every motion loop below (takeoff, climb, spin, go-to-
+ * height, land): crash/tumble, remote ESTOP, then remote STOP, in that
+ * priority order. Whichever one fires takes over the flight (flyAbort() or
+ * flyLand()) and returns true so the calling loop bails out immediately —
+ * since flyLand()/flyAbort() are ordinary nested calls in the same task,
+ * this is safe with no extra synchronisation. */
+static bool flyControlGuard(void)
 {
   if (gCrashed) return true;
+
   if (supervisorIsCrashed() || supervisorIsTumbled()) {
     gCrashed = true;
     commanderRelaxPriority();      /* stop forcing setpoints onto a downed drone */
@@ -172,6 +181,21 @@ static bool flyCrashGuard(void)
     DEBUG_PRINT("CRASH/TUMBLE detected — disarmed, motors locked off\n");
     return true;
   }
+
+  if (cmdLinkEstopRequested()) {
+    cmdLinkClear();
+    DEBUG_PRINT("Remote ESTOP — landing immediately from current position\n");
+    flyAbort();
+    return true;
+  }
+
+  if (cmdLinkStopRequested()) {
+    cmdLinkClear();
+    DEBUG_PRINT("Remote STOP — returning to start and landing\n");
+    flyLand();
+    return true;
+  }
+
   return false;
 }
 
@@ -202,7 +226,7 @@ void flyTakeOff(void)
    * looks fluid. */
   float dz = cfgTakeoffSpeed * STEP_S;           /* metres per step */
   for (float z = cfgStartHeight; z < cfgHoverHeight; z += dz) {
-    if (flyCrashGuard()) return;
+    if (flyControlGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
   }
@@ -240,7 +264,7 @@ void flySpin360(void)
   float z = (currentH > MIN_HEIGHT) ? currentH : cfgHoverHeight;
 
   for (uint32_t i = 0; i < steps; i++) {
-    if (flyCrashGuard()) return;
+    if (flyControlGuard()) return;
     sendSpinSetpoint(holdX, holdY, z, rate);
     vTaskDelay(M2T(STEP_MS));
   }
@@ -271,7 +295,7 @@ void flyClimbToCeiling(void)
 
   uint8_t detDiv = 0u;
   while (z < MAX_HEIGHT) {
-    if (flyCrashGuard()) return;
+    if (flyControlGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
 
@@ -314,7 +338,7 @@ void flyGoToHeight(float targetHeight)
   if (targetHeight > z) {
     /* Ascending */
     while (z < targetHeight && z < MAX_HEIGHT) {
-      if (flyCrashGuard()) return;
+      if (flyControlGuard()) return;
       sendPositionSetpoint(holdX, holdY, z, holdYaw);
       vTaskDelay(M2T(STEP_MS));
       z += dz;
@@ -322,7 +346,7 @@ void flyGoToHeight(float targetHeight)
   } else {
     /* Descending */
     while (z > targetHeight && z > MIN_HEIGHT) {
-      if (flyCrashGuard()) return;
+      if (flyControlGuard()) return;
       sendPositionSetpoint(holdX, holdY, z, holdYaw);
       vTaskDelay(M2T(STEP_MS));
       z -= dz;
@@ -342,6 +366,12 @@ void flyGoToHeight(float targetHeight)
 
 void flyLand(void)
 {
+  /* Already on the ground (e.g. a STOP/ESTOP already landed it) — nothing
+   * to do. Without this guard, currentH==0 would make the descent loop
+   * below think it needs to drop from cfgHoverHeight and re-take control
+   * of an idle, disarmed drone. */
+  if (state == FLY_STATE_IDLE) return;
+
   state = FLY_STATE_LANDING;
   DEBUG_PRINT("Landing slowly at %.2f m/s\n", (double)cfgLandSpeed);
 
@@ -351,7 +381,7 @@ void flyLand(void)
   float dz     = cfgLandSpeed * STEP_S;          /* metres per step */
 
   for (float z = startZ; z > LANDING_HEIGHT; z -= dz) {
-    if (flyCrashGuard()) return;
+    if (flyControlGuard()) return;
     sendPositionSetpoint(holdX, holdY, z, holdYaw);
     vTaskDelay(M2T(STEP_MS));
   }

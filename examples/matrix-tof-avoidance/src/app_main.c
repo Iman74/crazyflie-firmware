@@ -69,6 +69,7 @@
 #include "tof_process.h"
 #include "fly_control.h"
 #include "tof_stream.h"
+#include "cmd_link.h"
 
 /* =========================================================================
  * Configuration
@@ -364,6 +365,7 @@ void appMain(void)
 
   signalsInit();   /* start the independent LED + sound tasks */
   tofStreamInit(); /* broadcast both ToF frames over CRTP for the ground station */
+  cmdLinkInit();   /* listen for remote START/STOP/ESTOP commands */
 
   DEBUG_PRINT("Matrix ToF avoidance starting\n");
 
@@ -408,6 +410,27 @@ void appMain(void)
   }
 
   /* ------------------------------------------------------------------ */
+  /* STEP 1c — Pick up any remote START parameters sent before takeoff.  */
+  /*   The flight still launches with defaults if nothing arrives — this */
+  /*   is an override, not a gate, so the drone stays flyable with zero  */
+  /*   Python involvement. flightDurationSec is enforced between the     */
+  /*   choreography phases below, not inside fly_control.                */
+  /* ------------------------------------------------------------------ */
+
+  AppStartParams startParams;
+  cmdLinkPollStart(&startParams);
+  if (startParams.hoverHeight > 0.05f) {
+    paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
+    if (PARAM_VARID_IS_VALID(hoverId)) {
+      paramSetFloat(hoverId, startParams.hoverHeight);
+      DEBUG_PRINT("Remote START: hover height set to %.2f m\n", (double)startParams.hoverHeight);
+    }
+  }
+  uint32_t maxFlightMs = (startParams.flightDurationSec > 0u)
+                            ? (uint32_t)startParams.flightDurationSec * 1000u
+                            : 0u;   /* 0 = no limit, run the full choreography */
+
+  /* ------------------------------------------------------------------ */
   /* STEP 2 — Countdown (the tune lasts 5 s; LED animates on its task)   */
   /* ------------------------------------------------------------------ */
 
@@ -431,45 +454,67 @@ void appMain(void)
   signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
   flyTakeOff();
 
+  /* A remote START flightDurationSec caps the choreography: once elapsed,
+   * remaining phases are skipped and step 11 lands normally. STOP/ESTOP
+   * are handled independently, inside fly_control's own per-step guard —
+   * this only covers the "let it fly for N seconds" case. */
+  uint32_t flightStartTick = xTaskGetTickCount();
+  #define FLIGHT_TIME_UP() \
+    (maxFlightMs > 0u && (xTaskGetTickCount() - flightStartTick) >= pdMS_TO_TICKS(maxFlightMs))
+
   /* ------------------------------------------------------------------ */
   /* STEP 5 — Climb until ceiling detected OR reach max height         */
   /* ------------------------------------------------------------------ */
 
-  flyClimbToCeiling();
+  if (!FLIGHT_TIME_UP()) {
+    flyClimbToCeiling();
+  }
 
   /* ------------------------------------------------------------------ */
   /* STEP 6 — Spin 360° at ceiling or max height                       */
   /* ------------------------------------------------------------------ */
 
-  flySpin360();
+  if (!FLIGHT_TIME_UP()) {
+    flySpin360();
+  }
 
   /* ------------------------------------------------------------------ */
   /* STEP 7 — Descend to mid height (half of current)                  */
   /* ------------------------------------------------------------------ */
 
-  float maxClimbHeight = flyGetCurrentHeight();
-  float midHeight = maxClimbHeight * 0.5f;
-  DEBUG_PRINT("Descending to mid height: %.2f m\n", (double)midHeight);
-  flyGoToHeight(midHeight);
+  if (!FLIGHT_TIME_UP()) {
+    float maxClimbHeight = flyGetCurrentHeight();
+    float midHeight = maxClimbHeight * 0.5f;
+    DEBUG_PRINT("Descending to mid height: %.2f m\n", (double)midHeight);
+    flyGoToHeight(midHeight);
+  }
 
   /* ------------------------------------------------------------------ */
   /* STEP 8 — Spin 360° at mid height                                  */
   /* ------------------------------------------------------------------ */
 
-  flySpin360();
+  if (!FLIGHT_TIME_UP()) {
+    flySpin360();
+  }
 
   /* ------------------------------------------------------------------ */
   /* STEP 9 — Descend to 0.6m (or ground detection)                    */
   /* ------------------------------------------------------------------ */
 
-  DEBUG_PRINT("Descending to 0.6m for final spin...\n");
-  flyGoToHeight(0.6f);
+  if (!FLIGHT_TIME_UP()) {
+    DEBUG_PRINT("Descending to 0.6m for final spin...\n");
+    flyGoToHeight(0.6f);
+  }
 
   /* ------------------------------------------------------------------ */
   /* STEP 10 — Spin 360° if ground detected, then land                 */
   /* ------------------------------------------------------------------ */
 
-  flySpinIfGroundDetected();
+  if (!FLIGHT_TIME_UP()) {
+    flySpinIfGroundDetected();
+  }
+
+  #undef FLIGHT_TIME_UP
 
   /* ------------------------------------------------------------------ */
   /* STEP 11 — Slow, smooth landing                                    */
