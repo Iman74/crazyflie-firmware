@@ -68,6 +68,7 @@
 #include "matrix_tof_deck.h"
 #include "tof_process.h"
 #include "fly_control.h"
+#include "tof_stream.h"
 
 /* =========================================================================
  * Configuration
@@ -362,6 +363,7 @@ void appMain(void)
   systemWaitStart();
 
   signalsInit();   /* start the independent LED + sound tasks */
+  tofStreamInit(); /* broadcast both ToF frames over CRTP for the ground station */
 
   DEBUG_PRINT("Matrix ToF avoidance starting\n");
 
