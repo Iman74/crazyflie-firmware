@@ -64,9 +64,16 @@ static void streamTask(void *arg)
     if (matrixTofGetFrame(MATRIX_TOF_SENSOR_FORWARD, &frame) && frame.valid) {
       sendFrame((uint8_t)MATRIX_TOF_SENSOR_FORWARD, &frame, seq);
     }
+    /* Backward sensor hardware isn't working yet and its GUI panel is
+     * disabled — skip streaming it too, cutting radio packet count roughly
+     * in half (was contributing ~75 pkt/s of the reported packet loss for
+     * data nobody was looking at). Re-enable alongside the GUI panel once
+     * the hardware is fixed. */
+#if 0
     if (matrixTofGetFrame(MATRIX_TOF_SENSOR_BACKWARD, &frame) && frame.valid) {
       sendFrame((uint8_t)MATRIX_TOF_SENSOR_BACKWARD, &frame, seq);
     }
+#endif
     seq++;
   }
 }
