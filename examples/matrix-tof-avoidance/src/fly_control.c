@@ -84,6 +84,11 @@ static float     holdX        = 0.f;
 static float     holdY        = 0.f;
 static float     holdYaw      = 0.f;
 
+/* The heading at the very first liftoff. holdYaw gets refreshed after every
+ * spin, but takeoffYaw never changes — it's what landing restores to at the
+ * end, regardless of which way the choreography left the drone facing. */
+static float     takeoffYaw   = 0.f;
+
 /* =========================================================================
  * Helpers
  * ========================================================================= */
@@ -215,9 +220,10 @@ void flyTakeOff(void)
   point_t pos;
   memset(&pos, 0, sizeof(pos));
   estimatorKalmanGetEstimatedPos(&pos);
-  holdX   = pos.x;
-  holdY   = pos.y;
-  holdYaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+  holdX      = pos.x;
+  holdY      = pos.y;
+  holdYaw    = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+  takeoffYaw = holdYaw;   /* remember the original heading for landing */
 
   state         = FLY_STATE_FLYING;
   flightStartMs = nowMs();
@@ -378,20 +384,26 @@ void flyLand(void)
   DEBUG_PRINT("Landing slowly at %.2f m/s\n", (double)cfgLandSpeed);
 
   /* Slow, smooth constant-velocity descent from the current height down to
-   * the cut-off height, holding x/y/yaw so it drops straight down. */
+   * the cut-off height, holding x/y so it drops straight down. Yaw is left
+   * free here — we track whatever heading the drone already has instead of
+   * fighting it back to holdYaw (which may be a stale post-spin value).
+   * Only position matters on the way down. */
   float startZ = currentH > 0.f ? currentH : cfgHoverHeight;
   float dz     = cfgLandSpeed * STEP_S;          /* metres per step */
 
   for (float z = startZ; z > LANDING_HEIGHT; z -= dz) {
     if (flyControlGuard()) return;
-    sendPositionSetpoint(holdX, holdY, z, holdYaw);
+    float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+    sendPositionSetpoint(holdX, holdY, z, yawNow);
     vTaskDelay(M2T(STEP_MS));
   }
 
-  /* Brief hold at the cut-off height so it touches down gently */
+  /* Final settle: fix the heading back to the original takeoff yaw so the
+   * drone touches down facing the way it started, regardless of where the
+   * choreography's spins left it pointing. */
   uint32_t touchSteps = (PRELAND_DELAY_MS / STEP_MS);
   for (uint32_t i = 0; i < touchSteps; i++) {
-    sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, holdYaw);
+    sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, takeoffYaw);
     vTaskDelay(M2T(STEP_MS));
   }
 
