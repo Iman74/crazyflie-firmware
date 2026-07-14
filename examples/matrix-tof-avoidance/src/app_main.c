@@ -488,9 +488,10 @@ void appMain(void)
      * the three phases this runs internally. */
     avoidFlightRun(maxFlightMs);
 
-    /* A tumble/crash is the one failure allowed to end the loop and power
-     * off — the motion calls already bailed out and the supervisor cut the
-     * motors, so flying again without inspecting the drone isn't safe. */
+    /* A tumble/crash is the one failure allowed to end the re-arm loop —
+     * the motion calls already bailed out and the supervisor cut the
+     * motors, so flying again without inspecting the drone isn't safe.
+     * errorAndIdle() signals the error 3x then idles, still powered on. */
     if (flyCrashed()) {
       errorAndIdle((uint8_t)PREFLIGHT_FAIL_CRASH);      /* does not return */
     }
