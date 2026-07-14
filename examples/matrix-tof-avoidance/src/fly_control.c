@@ -452,12 +452,14 @@ void flyLand(void)
     vTaskDelay(M2T(STEP_MS));
   }
 
-  /* Final settle: fix the heading back to the original takeoff yaw so the
-   * drone touches down facing the way it started, regardless of where the
-   * choreography's spins left it pointing. */
+  /* Final settle: only x/y matters at touchdown, not heading — no need to
+   * fight the yaw back to takeoffYaw here. Left commented out rather than
+   * deleted in case this is revisited later. */
   uint32_t touchSteps = (PRELAND_DELAY_MS / STEP_MS);
   for (uint32_t i = 0; i < touchSteps; i++) {
-    sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, takeoffYaw);
+    float yawNow = logGetFloat(logGetVarId("stateEstimate", "yaw"));
+    sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, yawNow);
+    // sendPositionSetpoint(holdX, holdY, LANDING_HEIGHT, takeoffYaw);
     vTaskDelay(M2T(STEP_MS));
   }
 
