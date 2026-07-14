@@ -338,11 +338,116 @@ static float escapeTurn(float raw)
 }
 
 /* =========================================================================
- * Decision logic
+ * Ceiling / ground detection from the vertical distance profile (ToF only)
+ *
+ * The sensor faces forward with a ~45° vertical FoV: row 0 looks up ~+22°,
+ * row 7 looks down ~-22°, middle rows look straight ahead. A horizontal
+ * surface ABOVE the drone is seen only by the upper rows, at a slant range
+ * that grows as the rays tilt down — so a ceiling appears as "closest returns
+ * in the top band, farther/empty below". A vertical wall ahead is roughly
+ * uniform across rows (closest at the middle); a floor mirrors the ceiling.
+ * We use that vertical gradient to tell a ceiling from a wall with ToF alone.
+ *
+ * This is the ONLY ceiling/ground check in the codebase — it used to run
+ * alongside a second, cruder check inside the decision logic below (a
+ * blob's bounding box merely touching the top/bottom rows), and the two
+ * could disagree: a floor blob connected via the flood-fill to a farther
+ * wall/doorway could touch the top rows without any real ceiling being
+ * present, misfiring a false "ceiling detected" descent while flying low
+ * over open ground. This band-gradient check is deliberately harder to
+ * fool that way, since it requires the top band to be meaningfully
+ * *closer* than the middle band, not just present at all.
  * ========================================================================= */
 
-static FlyCommand decide(const Blob *blobs, uint8_t n)
+/* Top band must be at least this much closer than the middle band to count as
+ * a ceiling/floor (rejects a flat wall, where the middle is the closest). */
+static uint16_t ceilGradient = 200u;   /* [mm] */
+static uint8_t  bandMinValid = 2u;     /* min valid zones in a band to trust  */
+
+typedef struct {
+  bool ceiling;
+  bool ground;
+} VerticalStructure;
+
+static inline VerticalStructure analyzeVerticalStructure(const uint16_t dist[TOF_ROWS][TOF_COLS])
 {
+  uint16_t rowMin[TOF_ROWS];
+  uint8_t  rowValid[TOF_ROWS];
+  for (uint8_t r = 0; r < TOF_ROWS; r++) {
+    rowMin[r]   = UINT16_MAX;
+    rowValid[r] = 0u;
+    for (uint8_t c = 0; c < TOF_COLS; c++) {
+      if (dist[r][c] != UINT16_MAX) {
+        rowValid[r]++;
+        if (dist[r][c] < rowMin[r]) rowMin[r] = dist[r][c];
+      }
+    }
+  }
+
+  /* Nearest valid distance in the top / middle / bottom bands */
+  uint16_t topD = (rowMin[0] < rowMin[1]) ? rowMin[0] : rowMin[1];
+  uint16_t midD = (rowMin[3] < rowMin[4]) ? rowMin[3] : rowMin[4];
+  uint16_t botD = (rowMin[6] < rowMin[7]) ? rowMin[6] : rowMin[7];
+  uint8_t  topV = (uint8_t)(rowValid[0] + rowValid[1]);
+  uint8_t  botV = (uint8_t)(rowValid[6] + rowValid[7]);
+
+  VerticalStructure vs;
+
+  /* Ceiling: top band close, and clearly closer than the middle (or the
+   * middle sees nothing) → a surface above with open space ahead. */
+  vs.ceiling = (topD < disCeiling) && (topV >= bandMinValid) &&
+               ((midD == UINT16_MAX) || ((uint32_t)topD + ceilGradient <= midD));
+
+  /* Ground: the mirror image at the bottom band. */
+  vs.ground  = (botD < disGround) && (botV >= bandMinValid) &&
+               ((midD == UINT16_MAX) || ((uint32_t)botD + ceilGradient <= midD));
+
+  logCeilingDetected = vs.ceiling ? 1u : 0u;
+  logGroundDetected  = vs.ground  ? 1u : 0u;
+  logCeilTopMm = (topD == UINT16_MAX) ? -1 : (int16_t)topD;
+  logCeilMidMm = (midD == UINT16_MAX) ? -1 : (int16_t)midD;
+  logGndBotMm  = (botD == UINT16_MAX) ? -1 : (int16_t)botD;
+
+  return vs;
+}
+
+/* =========================================================================
+ * Decision logic — one classifier, one motion mapper.
+ *
+ * classifyScene() is the single source of truth for "what does the drone
+ * see": it's the only place that decides ceiling vs. ground vs. obstacle
+ * vs. clear, using the vertical-structure gradient check above (not a
+ * per-blob bounding-box heuristic — see the comment on
+ * analyzeVerticalStructure()). planMotion() is a pure mapping from that
+ * classification to a FlyCommand and contains no sensor-geometry logic of
+ * its own, so the two concerns can't silently disagree with each other the
+ * way the old combined decide() and analyzeVerticalStructure() could.
+ * ========================================================================= */
+
+typedef enum {
+  SCENE_CLEAR,       /* nothing within disProcess — fly forward           */
+  SCENE_CEILING,     /* vertical-structure gradient says ceiling above    */
+  SCENE_GROUND,      /* vertical-structure gradient says ground below     */
+  SCENE_TOO_CLOSE,   /* nearest obstacle blob is inside disFear           */
+  SCENE_OBSTACLE,    /* a real forward obstacle blob                      */
+} SceneKind;
+
+typedef struct {
+  SceneKind    kind;
+  const Blob  *obstacle;  /* valid only for SCENE_TOO_CLOSE/SCENE_OBSTACLE */
+} SceneClass;
+
+static inline SceneClass classifyScene(const uint16_t dist[TOF_ROWS][TOF_COLS],
+                                       const Blob *blobs, uint8_t n)
+{
+  /* Ceiling/ground take priority over any obstacle blob — they're a
+   * vertical-clearance safety concern, not a "something is in the way"
+   * concern, and the two can be true at the same time (e.g. low ceiling
+   * directly above a blob dead ahead). */
+  VerticalStructure vs = analyzeVerticalStructure(dist);
+  if (vs.ceiling) return (SceneClass){ .kind = SCENE_CEILING, .obstacle = NULL };
+  if (vs.ground)  return (SceneClass){ .kind = SCENE_GROUND,  .obstacle = NULL };
+
   /* Select the closest large-enough blob */
   uint16_t globalMin = UINT16_MAX;
   int8_t   sel = -1;
@@ -353,40 +458,21 @@ static FlyCommand decide(const Blob *blobs, uint8_t n)
     }
   }
 
-  if (sel < 0) {
-    /* Nothing close — fly forward */
-    logCeilingDetected = 0u;
-    logGroundDetected = 0u;
-    return (FlyCommand){ .vx = VEL_FULL, .vz = 0.f, .turn = 0.f };
-  }
+  if (sel < 0) return (SceneClass){ .kind = SCENE_CLEAR, .obstacle = NULL };
 
   const Blob *b = &blobs[sel];
-  float vx = 0.f, vz = 0.f, turn = 0.f;
+  if (b->minDist <= disFear) return (SceneClass){ .kind = SCENE_TOO_CLOSE, .obstacle = b };
+  return (SceneClass){ .kind = SCENE_OBSTACLE, .obstacle = b };
+}
 
-  if (b->minDist <= disFear) {
-    /* Too close — back off */
-    vx   = VEL_FEAR;
-    turn = 0.f;
-    logCeilingDetected = 0u;
-    logGroundDetected = 0u;
+/* Forward-obstacle distance/turn response — unchanged math from the
+ * pre-refactor decide(), just extracted so planMotion() stays a plain
+ * switch with no geometry of its own. */
+static inline FlyCommand planObstacleAvoidance(const Blob *b)
+{
+  float vx = 0.f, turn = 0.f;
 
-  } else if (b->botRow >= GROUND_ROW_MIN &&
-             b->minDist < disGround &&
-             b->centRow >= MID_ROW) {
-    /* Ground approaching */
-    vz = VEL_UP;
-    logCeilingDetected = 0u;
-    logGroundDetected = 1u;  /* signal ground detected */
-
-  } else if (b->topRow <= CEILING_ROW_MAX &&
-             b->minDist < disCeiling) {
-    /* Ceiling approaching (must be in top rows, distance < threshold)
-     * Removed centRow check because ceiling directly above fills entire FOV */
-    vz = VEL_DOWN;
-    logCeilingDetected = 1u;  /* signal ceiling detected */
-    logGroundDetected = 0u;
-
-  } else if (b->minDist < disReact) {
+  if (b->minDist < disReact) {
     /* Scale forward velocity linearly between disStop and disReact */
     vx = (float)(b->minDist - disStop) / (float)(disReact - disStop);
     if (vx < 0.f) vx = 0.f;
@@ -416,68 +502,36 @@ static FlyCommand decide(const Blob *blobs, uint8_t n)
 
   } else {
     vx = VEL_FULL;
-    logCeilingDetected = 0u;
-    logGroundDetected = 0u;
   }
 
-  turn = escapeTurn(turn);
-
-  return (FlyCommand){ .vx = vx, .vz = vz, .turn = turn };
+  return (FlyCommand){ .vx = vx, .vz = 0.f, .turn = turn };
 }
 
-/* =========================================================================
- * Ceiling / ground detection from the vertical distance profile (ToF only)
- *
- * The sensor faces forward with a ~45° vertical FoV: row 0 looks up ~+22°,
- * row 7 looks down ~-22°, middle rows look straight ahead. A horizontal
- * surface ABOVE the drone is seen only by the upper rows, at a slant range
- * that grows as the rays tilt down — so a ceiling appears as "closest returns
- * in the top band, farther/empty below". A vertical wall ahead is roughly
- * uniform across rows (closest at the middle); a floor mirrors the ceiling.
- * We use that vertical gradient to tell a ceiling from a wall with ToF alone.
- * ========================================================================= */
-
-/* Top band must be at least this much closer than the middle band to count as
- * a ceiling/floor (rejects a flat wall, where the middle is the closest). */
-static uint16_t ceilGradient = 200u;   /* [mm] */
-static uint8_t  bandMinValid = 2u;     /* min valid zones in a band to trust  */
-
-static void analyzeVerticalStructure(const uint16_t dist[TOF_ROWS][TOF_COLS])
+static inline FlyCommand planMotion(const SceneClass *scene)
 {
-  uint16_t rowMin[TOF_ROWS];
-  uint8_t  rowValid[TOF_ROWS];
-  for (uint8_t r = 0; r < TOF_ROWS; r++) {
-    rowMin[r]   = UINT16_MAX;
-    rowValid[r] = 0u;
-    for (uint8_t c = 0; c < TOF_COLS; c++) {
-      if (dist[r][c] != UINT16_MAX) {
-        rowValid[r]++;
-        if (dist[r][c] < rowMin[r]) rowMin[r] = dist[r][c];
-      }
-    }
+  FlyCommand cmd;
+
+  switch (scene->kind) {
+    case SCENE_CEILING:
+      cmd = (FlyCommand){ .vx = 0.f, .vz = VEL_DOWN, .turn = 0.f };
+      break;
+    case SCENE_GROUND:
+      cmd = (FlyCommand){ .vx = 0.f, .vz = VEL_UP, .turn = 0.f };
+      break;
+    case SCENE_TOO_CLOSE:
+      cmd = (FlyCommand){ .vx = VEL_FEAR, .vz = 0.f, .turn = 0.f };
+      break;
+    case SCENE_OBSTACLE:
+      cmd = planObstacleAvoidance(scene->obstacle);
+      break;
+    case SCENE_CLEAR:
+    default:
+      cmd = (FlyCommand){ .vx = VEL_FULL, .vz = 0.f, .turn = 0.f };
+      break;
   }
 
-  /* Nearest valid distance in the top / middle / bottom bands */
-  uint16_t topD = (rowMin[0] < rowMin[1]) ? rowMin[0] : rowMin[1];
-  uint16_t midD = (rowMin[3] < rowMin[4]) ? rowMin[3] : rowMin[4];
-  uint16_t botD = (rowMin[6] < rowMin[7]) ? rowMin[6] : rowMin[7];
-  uint8_t  topV = (uint8_t)(rowValid[0] + rowValid[1]);
-  uint8_t  botV = (uint8_t)(rowValid[6] + rowValid[7]);
-
-  /* Ceiling: top band close, and clearly closer than the middle (or the
-   * middle sees nothing) → a surface above with open space ahead. */
-  bool ceiling = (topD < disCeiling) && (topV >= bandMinValid) &&
-                 ((midD == UINT16_MAX) || ((uint32_t)topD + ceilGradient <= midD));
-
-  /* Ground: the mirror image at the bottom band. */
-  bool ground  = (botD < disGround) && (botV >= bandMinValid) &&
-                 ((midD == UINT16_MAX) || ((uint32_t)botD + ceilGradient <= midD));
-
-  logCeilingDetected = ceiling ? 1u : 0u;
-  logGroundDetected  = ground  ? 1u : 0u;
-  logCeilTopMm = (topD == UINT16_MAX) ? -1 : (int16_t)topD;
-  logCeilMidMm = (midD == UINT16_MAX) ? -1 : (int16_t)midD;
-  logGndBotMm  = (botD == UINT16_MAX) ? -1 : (int16_t)botD;
+  cmd.turn = escapeTurn(cmd.turn);
+  return cmd;
 }
 
 /* =========================================================================
@@ -520,14 +574,9 @@ FlyCommand tofProcessFrame(const MatrixTofFrame *frame)
     blobs[k] = extractFeatures(blobMasks[k], dist);
   }
 
-  /* ---- 4. Decision ----------------------------------------------------- */
-  FlyCommand cmd = decide(blobs, nCapped);
-
-  /* ---- 4b. Ceiling/ground from the vertical gradient (ToF-only, robust).
-   * This is the authority for the detection flags — it overrides the simpler
-   * blob-based guesses in decide() because it can separate a ceiling from a
-   * forward wall. ----------------------------------------------------------*/
-  analyzeVerticalStructure(dist);
+  /* ---- 4. Decision: classify what's in view, then map to a command ----- */
+  SceneClass scene = classifyScene(dist, blobs, nCapped);
+  FlyCommand cmd   = planMotion(&scene);
 
   /* ---- 5. Update log variables ---------------------------------------- */
   logVx        = cmd.vx;
