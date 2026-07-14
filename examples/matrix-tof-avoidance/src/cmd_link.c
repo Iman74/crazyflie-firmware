@@ -22,12 +22,15 @@ typedef enum {
   APP_CMD_START = 1,
   APP_CMD_STOP  = 2,
   APP_CMD_ESTOP = 3,
+  APP_CMD_SCAN  = 4,
 } AppCmdId;
 
 static volatile bool gStartPending = false;
 static volatile bool gStopPending  = false;
 static volatile bool gEstopPending = false;
+static volatile bool gScanPending  = false;
 static AppStartParams gStartParams;
+static AppScanParams  gScanParams;
 
 static void cmdLinkCallback(CRTPPacket *pk)
 {
@@ -48,6 +51,20 @@ static void cmdLinkCallback(CRTPPacket *pk)
       gStartPending = true;
       DEBUG_PRINT("START recv: durationSec=%u hoverH=%d mm\n",
                   (unsigned)p.flightDurationSec, (int)(p.hoverHeight * 1000.f));
+      break;
+    }
+    case APP_CMD_SCAN: {
+      AppScanParams p = { .hoverHeight = 0.f, .spinRateDegS = 0.f };
+      if (pk->size >= 5) {
+        memcpy(&p.hoverHeight, &pk->data[1], sizeof(float));
+      }
+      if (pk->size >= 9) {
+        memcpy(&p.spinRateDegS, &pk->data[5], sizeof(float));
+      }
+      gScanParams = p;
+      gScanPending = true;
+      DEBUG_PRINT("SCAN recv: hoverH=%d mm spinRate=%d mdeg/s\n",
+                  (int)(p.hoverHeight * 1000.f), (int)(p.spinRateDegS * 1000.f));
       break;
     }
     case APP_CMD_STOP:
@@ -73,6 +90,17 @@ bool cmdLinkPollStart(AppStartParams *params)
   if (gStartPending) {
     gStartPending = false;
     *params = gStartParams;
+    return true;
+  }
+  memset(params, 0, sizeof(*params));
+  return false;
+}
+
+bool cmdLinkPollScan(AppScanParams *params)
+{
+  if (gScanPending) {
+    gScanPending = false;
+    *params = gScanParams;
     return true;
   }
   memset(params, 0, sizeof(*params));

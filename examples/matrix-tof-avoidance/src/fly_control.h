@@ -36,6 +36,16 @@ void flyTakeOff(void);
 void flySpin360(void);
 
 /**
+ * Rotate the drone a full 360 degrees in place for a sensor scan —
+ * independent of flyCtrl.spinAngle (which flySpin360() uses and the
+ * choreography tunes to 90 deg per step; scan always sweeps the full
+ * circle regardless of that setting). Position-held on x/y/z, yaws at
+ * spinRateDegS (or flyCtrl.spinRate if spinRateDegS <= 0). Blocks until
+ * the rotation completes. No-op unless currently FLY_STATE_FLYING.
+ */
+void flyScanSpin(float spinRateDegS);
+
+/**
  * Climb smoothly until ceiling is detected (TOF). Does NOT land automatically.
  * Use after takeoff; follow with flySpin360() at ceiling height.
  */

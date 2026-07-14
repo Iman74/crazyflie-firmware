@@ -304,20 +304,24 @@ void flyTakeOff(void)
   DEBUG_PRINT("Airborne and hovering at %.2f m\n", (double)cfgHoverHeight);
 }
 
-void flySpin360(void)
+/* Shared by flySpin360() (choreography, angle/rate from cfgSpinAngle/
+ * cfgSpinRate) and flyScanSpin() (sensor scan, always the full 360 deg
+ * regardless of cfgSpinAngle). Behaviour for flySpin360()'s existing
+ * callers is unchanged — it now just calls this with the same values it
+ * used to compute inline. */
+static void spinInPlace(float angleDeg, float rateDegS)
 {
   if (state != FLY_STATE_FLYING) return;
 
-  DEBUG_PRINT("Spinning %.0f deg at %.0f deg/s\n",
-              (double)cfgSpinAngle, (double)cfgSpinRate);
-
-  float rate = cfgSpinRate;
+  float rate = rateDegS;
   if (rate < 5.0f)   rate = 5.0f;     /* keep it sane / smooth */
   if (rate > 120.0f) rate = 120.0f;
 
-  float angle = cfgSpinAngle;
+  float angle = angleDeg;
   if (angle < 10.0f)  angle = 10.0f;
   if (angle > 360.0f) angle = 360.0f;
+
+  DEBUG_PRINT("Spinning %.0f deg at %.0f deg/s\n", (double)angle, (double)rate);
 
   float    durationS = angle / rate;
   uint32_t steps     = (uint32_t)(durationS / STEP_S);
@@ -341,6 +345,17 @@ void flySpin360(void)
   /* Refresh held heading after the spin so landing keeps it steady */
   holdYaw = logGetFloat(logGetVarId("stateEstimate", "yaw"));
   DEBUG_PRINT("Spin complete\n");
+}
+
+void flySpin360(void)
+{
+  spinInPlace(cfgSpinAngle, cfgSpinRate);
+}
+
+void flyScanSpin(float spinRateDegS)
+{
+  float rate = (spinRateDegS > 0.0f) ? spinRateDegS : cfgSpinRate;
+  spinInPlace(360.0f, rate);
 }
 
 void flyClimbToCeiling(void)

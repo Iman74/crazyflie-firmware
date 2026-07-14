@@ -377,6 +377,19 @@ static bool runHealthTests(void)
   return true;
 }
 
+/* Shared by the START and SCAN dispatch below — both remote commands carry
+ * an optional hoverHeight override applied the same way. */
+static void applyHoverHeightOverride(float hoverHeight)
+{
+  if (hoverHeight > 0.05f) {
+    paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
+    if (PARAM_VARID_IS_VALID(hoverId)) {
+      paramSetFloat(hoverId, hoverHeight);
+      DEBUG_PRINT("Remote command: hover height set to %.2f m\n", (double)hoverHeight);
+    }
+  }
+}
+
 /* =========================================================================
  * Main app entry point
  * ========================================================================= */
@@ -434,38 +447,48 @@ void appMain(void)
   }
 
   /* ------------------------------------------------------------------ */
-  /* STEP 1c onward — repeats forever: wait for START, fly, land, repeat. */
-  /*   The drone NEVER launches on its own: preflight/health checks only */
-  /*   prove it is safe to fly, they do not authorise takeoff. A ground-  */
-  /*   station operator must send START (with optional hoverHeight /     */
-  /*   flightDurationSec) before each countdown. After landing, control  */
-  /*   returns to ARMED instead of going idle — fly again as many times  */
-  /*   as you like without a power cycle. The wait has no timeout: the   */
-  /*   drone stays ARMED and waits as long as it takes, and never gives  */
-  /*   up or powers itself off on a successful landing.                 */
+  /* STEP 1c onward — repeats forever: wait for START or SCAN, fly, land, */
+  /*   repeat. The drone NEVER launches on its own: preflight/health      */
+  /*   checks only prove it is safe to fly, they do not authorise         */
+  /*   takeoff. A ground-station operator must send a command before each */
+  /*   countdown:                                                        */
+  /*     START — forward flight, obstacle avoidance, return to base.      */
+  /*     SCAN  — takeoff, one full in-place 360-deg spin, land. No        */
+  /*             avoidFlightRun()/tofProcessFrame() involved at all — a   */
+  /*             scan flight never calls into the obstacle-avoidance      */
+  /*             path, by construction, not just by skipping a step.      */
+  /*   After landing, control returns to ARMED instead of going idle —    */
+  /*   fly again as many times as you like without a power cycle. The     */
+  /*   wait has no timeout: the drone stays ARMED and waits as long as it */
+  /*   takes, and never gives up or powers itself off on a successful     */
+  /*   landing.                                                          */
   /* ------------------------------------------------------------------ */
 
   for (;;) {
-    DEBUG_PRINT("Armed — waiting for remote START command...\n");
+    DEBUG_PRINT("Armed — waiting for remote START/SCAN command...\n");
     gAppStatus = APP_STATUS_ARMED;
     signalsLed(LED_PAT_WAITING);
 
     AppStartParams startParams;
-    while (!cmdLinkPollStart(&startParams)) {
+    AppScanParams  scanParams;
+    bool isScan = false;
+    for (;;) {
+      if (cmdLinkPollStart(&startParams)) { isScan = false; break; }
+      if (cmdLinkPollScan(&scanParams))   { isScan = true;  break; }
       vTaskDelay(M2T(100));
     }
 
-    DEBUG_PRINT("START received — beginning flight sequence\n");
-    if (startParams.hoverHeight > 0.05f) {
-      paramVarId_t hoverId = paramGetVarId("flyCtrl", "hoverH");
-      if (PARAM_VARID_IS_VALID(hoverId)) {
-        paramSetFloat(hoverId, startParams.hoverHeight);
-        DEBUG_PRINT("Remote START: hover height set to %.2f m\n", (double)startParams.hoverHeight);
-      }
+    uint32_t maxFlightMs = 0u;
+    if (isScan) {
+      DEBUG_PRINT("SCAN received — beginning scan sequence\n");
+      applyHoverHeightOverride(scanParams.hoverHeight);
+    } else {
+      DEBUG_PRINT("START received — beginning flight sequence\n");
+      applyHoverHeightOverride(startParams.hoverHeight);
+      maxFlightMs = (startParams.flightDurationSec > 0u)
+                        ? (uint32_t)startParams.flightDurationSec * 1000u
+                        : 0u;   /* 0 = no limit, run the full choreography */
     }
-    uint32_t maxFlightMs = (startParams.flightDurationSec > 0u)
-                              ? (uint32_t)startParams.flightDurationSec * 1000u
-                              : 0u;   /* 0 = no limit, run the full choreography */
 
     /* STEP 2 — Countdown (the tune lasts 5 s; LED animates on its task) */
     DEBUG_PRINT("Countdown\n");
@@ -482,11 +505,21 @@ void appMain(void)
     signalsLed(LED_PAT_FLYING);   /* LED heartbeat runs on its own task */
     flyTakeOff();
 
-    /* STEP 5 — Drive forward, avoiding obstacles with the forward ToF
-     * sensor, for maxFlightMs (or indefinitely if 0 — STOP/ESTOP end it).
-     * Then return to the takeoff spot and land. See avoid_flight.c for
-     * the three phases this runs internally. */
-    avoidFlightRun(maxFlightMs);
+    if (isScan) {
+      /* STEP 5 (SCAN) — one full in-place 360-deg spin, then land.
+       * Deliberately does NOT call avoidFlightRun(): a scan flight never
+       * reads tof_process.c's decision logic, it only spins in place and
+       * lets tof_stream.c broadcast the raw sensor frames for the ground
+       * station to reconstruct into a map. */
+      flyScanSpin(scanParams.spinRateDegS);
+      flyLand();
+    } else {
+      /* STEP 5 (START) — Drive forward, avoiding obstacles with the
+       * forward ToF sensor, for maxFlightMs (or indefinitely if 0 —
+       * STOP/ESTOP end it). Then return to the takeoff spot and land.
+       * See avoid_flight.c for the three phases this runs internally. */
+      avoidFlightRun(maxFlightMs);
+    }
 
     /* A tumble/crash is the one failure allowed to end the re-arm loop —
      * the motion calls already bailed out and the supervisor cut the
