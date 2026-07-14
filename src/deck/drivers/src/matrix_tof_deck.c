@@ -23,9 +23,12 @@
  *
  * Initialisation sequence:
  *   1. TCA6408A init — all LPN pins LOW (sensors in standby)
- *   2. Bring forward LPN HIGH — forward sensor becomes active at 0x52
+ *   2. Pulse forward RST (assert/hold/release) — guarantees a real
+ *      power-on-reset regardless of prior session state, then bring LPN
+ *      HIGH — forward sensor becomes active at default address 0x52
  *   3. Init forward VL53L5CX, configure 8x8 @ 15 Hz continuous
- *   4. Bring backward LPN HIGH — backward sensor wakes at default 0x52
+ *   4. Pulse backward RST, then bring backward LPN HIGH — backward sensor
+ *      wakes at default 0x52
  *   5. Reassign backward address to 0x54
  *   6. Init backward VL53L5CX, configure 8x8 @ 15 Hz continuous
  *   7. Start both sensors ranging
@@ -290,13 +293,28 @@ static void matrixTofInit(DeckInfo *info)
   /* The Flow deck's VL53L1x boots at 0x52 but relocates itself to 0x6A-0x6F
    * during its own (earlier) init, so 0x52 is free for us here. We bring up
    * one sensor at a time at 0x52, then move it to its unique address, before
-   * waking the next. RST is left low (released) by tca6408aInit; only LPN is
-   * driven — toggling a sensor's LPN low after assigning its address would
-   * revert it to 0x52, so each LPN stays high once raised. */
+   * waking the next.
+   *
+   * RST is pulsed (asserted high, held, released low) for each sensor before
+   * waking it — NOT just left released as before. LPn (standby) alone does
+   * not reliably clear a sensor's previously-assigned I2C address: on a quick
+   * power-cycle that doesn't fully drain the deck's rail, a sensor already
+   * reassigned to 0x54/0x56 from a prior boot can still be listening there
+   * instead of the default 0x52, so the presence probe below finds nothing
+   * and the sensor is wrongly marked ABSENT (observed as "needs ~10s fully
+   * powered off to work again" — a real hardware reset achieves in
+   * milliseconds what an accidental full power drain was doing by accident).
+   * Once reset, LPn stays high for the rest of the session as before —
+   * toggling LPn low after assigning the address would itself revert the
+   * sensor back to 0x52. */
+#define TOF_RESET_PULSE_MS  2u
 
-  /* --- Forward sensor: wake (LPN high), init at 0x52, move to 0x54 ---- */
+  /* --- Forward sensor: reset, wake (LPN high), init at 0x52, move to 0x54 */
   /* initSensor() sets sensorState; light the status LED solid on success
    * (the per-frame heartbeat in updateFrame() takes over once ranging runs). */
+  tca6408aSetPin(&gpioExp, PIN_RST_FORWARD, true);
+  vTaskDelay(M2T(TOF_RESET_PULSE_MS));
+  tca6408aSetPin(&gpioExp, PIN_RST_FORWARD, false);
   tca6408aSetPin(&gpioExp, PIN_LPN_FORWARD, true);
   vTaskDelay(M2T(10));
   if (initSensor(MATRIX_TOF_SENSOR_FORWARD, VL53L5CX_ADDR_FORWARD)) {
@@ -307,8 +325,11 @@ static void matrixTofInit(DeckInfo *info)
     tca6408aSetPin(&gpioExp, PIN_LPN_FORWARD, false);
   }
 
-  /* --- Backward sensor: wake (LPN high), init at 0x52, move to 0x56 --- */
+  /* --- Backward sensor: reset, wake (LPN high), init at 0x52, move to 0x56 */
   /* Forward is already at 0x54, so backward alone holds 0x52 now. */
+  tca6408aSetPin(&gpioExp, PIN_RST_BACKWARD, true);
+  vTaskDelay(M2T(TOF_RESET_PULSE_MS));
+  tca6408aSetPin(&gpioExp, PIN_RST_BACKWARD, false);
   tca6408aSetPin(&gpioExp, PIN_LPN_BACKWARD, true);
   vTaskDelay(M2T(10));
   if (initSensor(MATRIX_TOF_SENSOR_BACKWARD, VL53L5CX_ADDR_BACKWARD)) {
