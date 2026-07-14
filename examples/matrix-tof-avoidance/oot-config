@@ -12,3 +12,14 @@ CONFIG_APP_ENABLE=y
 # blob arrays). 1024 was too tight and overflowed the stack during the climb.
 CONFIG_APP_STACKSIZE=2048
 CONFIG_APP_PRIORITY=1
+
+# AI-deck: broadcast its own WiFi access point at boot instead of keeping
+# whatever config it already had (CONFIG_DECK_AI itself defaults to y
+# already, no need to set it here).
+#
+# NOTE: this commits a real WiFi password in plaintext. Fine to keep in
+# local git history, but do NOT push this commit to the public myfork
+# remote — squash/redact it first if this branch is ever pushed again.
+CONFIG_DECK_AI_WIFI_SETUP_AP=y
+CONFIG_DECK_AI_SSID="Intelifly"
+CONFIG_DECK_AI_PASSWORD="smart2026"
